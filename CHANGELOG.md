@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.5.0](https://github.com/stfsy/go-jwt-cookie/compare/v1.4.0...v1.5.0) (2026-12-09)
+
+
+### Features
+
+* **cookie:** add per-call max age and clearing ([4207270](https://github.com/stfsy/go-jwt-cookie/commit/42072704204fd0bc326e44ecfdd704f6d039b322))
+
+
+### Miscellaneous Chores
+
+* **ci:** remove versioning config ([92e01ae](https://github.com/stfsy/go-jwt-cookie/commit/92e01ae8d9e7ef575b83523c5115c83ad43bdf24))
+* **deps:** bump github.com/golang-jwt/jwt/v5 from 5.3.1 to 5.4.0 ([a4e953c](https://github.com/stfsy/go-jwt-cookie/commit/a4e953cf6a027f3582634c165efdf08c2f9f5811))
+* **deps:** bump github.com/golang-jwt/jwt/v5 from 5.3.1 to 5.4.0 ([966919a](https://github.com/stfsy/go-jwt-cookie/commit/966919ad59791eef28c6f37d0d1d9d19f340248f))
+* standardize release-please and stale workflows ([2e095e1](https://github.com/stfsy/go-jwt-cookie/commit/2e095e112694e5cfce14aebd2f68f8915f0c0189))
+* standardize release-please and stale workflows ([337429c](https://github.com/stfsy/go-jwt-cookie/commit/337429cd71b520ea7bb2e6d1981f0108c5fdda98))
+
 ## [1.4.0](https://github.com/stfsy/go-jwt-cookie/compare/v1.3.0...v1.4.0) (2026-10-04)
 
 
