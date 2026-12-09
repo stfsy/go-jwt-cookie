@@ -11,7 +11,7 @@ This library is intended to support your existing **session management**. It off
 - Simple constructor-based configuration pattern
 
 Custom claim limitation:
-- `SetJWTCookie` currently accepts custom claims as `map[string]string` only.
+- `SetJWTCookie` and `SetJWTCookieWithMaxAge` accept custom claims as `map[string]string` only.
 - Custom claim keys and values must be valid UTF-8 and contain only: `A-Z`, `a-z`, `0-9`, `_`, `+`, `#`, `-`.
 - Characters such as spaces, `.`, `/`, `@`, `:` and other punctuation are rejected.
 
@@ -94,6 +94,20 @@ func main() {
 
 	http.ListenAndServe(":8080", nil)
 }
+```
+
+### Per-call lifetime and cookie clearing
+
+Use `SetJWTCookieWithMaxAge` when a token should retain only part of the configured lifetime, such as a session moved between workspaces. The `maxAge` argument is expressed in seconds and overrides the manager's configured max age only for that call. It is used for both the JWT `exp` claim and the cookie's `Max-Age`:
+
+```go
+err := manager.SetJWTCookieWithMaxAge(w, r, claims, remainingSeconds)
+```
+
+To clear the cookie, use `ClearJWTCookie`. It reuses the manager's cookie name, path, domain, security, and SameSite configuration while emitting an expired, empty cookie:
+
+```go
+err := manager.ClearJWTCookie(w)
 ```
 
 ## Key Rotation

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/assert"
@@ -89,6 +90,115 @@ func TestSetJWTCookie_CustomCookieOptions(t *testing.T) {
 	assert.Equal(http.SameSiteStrictMode, cookie.SameSite)
 	assert.Equal("example.com", cookie.Domain)
 	assert.Equal("/api", cookie.Path)
+}
+
+func TestSetJWTCookieWithMaxAge(t *testing.T) {
+	signingKey := []byte("0123456789abcdef0123456789abcdef")
+	cm, err := NewCookieManager(
+		WithMaxAge(3600),
+		WithSigningKeyHMAC(signingKey, []byte("0123456789abcdef")),
+		WithSigningMethodHS256(),
+		WithValidationKeysHMAC([][]byte{signingKey}),
+		WithIssuer("iss"),
+		WithAudience("aud"),
+	)
+	assert.NoError(t, err)
+
+	tests := []struct {
+		name              string
+		maxAge            int
+		expectedCookieTTL int
+	}{
+		{name: "positive", maxAge: 120, expectedCookieTTL: 120},
+		{name: "zero", maxAge: 0, expectedCookieTTL: 0},
+		{name: "negative", maxAge: -30, expectedCookieTTL: -1},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			r := httptest.NewRequest(http.MethodGet, "/", nil)
+
+			err := cm.SetJWTCookieWithMaxAge(w, r, map[string]string{"user_id": "12345"}, tt.maxAge)
+			assert.NoError(t, err)
+
+			cookies := w.Result().Cookies()
+			assert.Len(t, cookies, 1)
+			assert.Equal(t, tt.expectedCookieTTL, cookies[0].MaxAge)
+
+			token, err := jwt.Parse(
+				cookies[0].Value,
+				func(token *jwt.Token) (any, error) { return signingKey, nil },
+				jwt.WithoutClaimsValidation(),
+			)
+			assert.NoError(t, err)
+			assert.True(t, token.Valid)
+
+			claims, ok := token.Claims.(jwt.MapClaims)
+			assert.True(t, ok)
+			assert.Equal(t, float64(tt.maxAge), claims["exp"].(float64)-claims["iat"].(float64))
+			assert.Equal(t, "12345", claims["user_id"])
+		})
+	}
+
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	err = cm.SetJWTCookie(w, r, nil)
+	assert.NoError(t, err)
+	assert.Equal(t, 3600, w.Result().Cookies()[0].MaxAge)
+}
+
+func TestSetJWTCookieWithMaxAge_InvalidClaims(t *testing.T) {
+	signingKey := []byte("0123456789abcdef0123456789abcdef")
+	cm, err := NewCookieManager(
+		WithSigningKeyHMAC(signingKey, []byte("0123456789abcdef")),
+		WithSigningMethodHS256(),
+		WithValidationKeysHMAC([][]byte{signingKey}),
+		WithIssuer("iss"),
+		WithAudience("aud"),
+	)
+	assert.NoError(t, err)
+
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	err = cm.SetJWTCookieWithMaxAge(w, r, map[string]string{"invalid key": "value"}, 120)
+	assert.Error(t, err)
+	assert.Empty(t, w.Header().Values("Set-Cookie"))
+}
+
+func TestClearJWTCookie(t *testing.T) {
+	signingKey := []byte("0123456789abcdef0123456789abcdef")
+	cm, err := NewCookieManager(
+		WithSecure(true),
+		WithHTTPOnly(false),
+		WithSameSite(http.SameSiteLaxMode),
+		WithDomain("example.com"),
+		WithPath("/api"),
+		WithCookieName("session"),
+		WithSigningKeyHMAC(signingKey, []byte("0123456789abcdef")),
+		WithSigningMethodHS256(),
+		WithValidationKeysHMAC([][]byte{signingKey}),
+		WithIssuer("iss"),
+		WithAudience("aud"),
+	)
+	assert.NoError(t, err)
+
+	w := httptest.NewRecorder()
+	err = cm.ClearJWTCookie(w)
+	assert.NoError(t, err)
+
+	cookies := w.Result().Cookies()
+	assert.Len(t, cookies, 1)
+	cookie := cookies[0]
+	assert.Equal(t, "session", cookie.Name)
+	assert.Empty(t, cookie.Value)
+	assert.Equal(t, "example.com", cookie.Domain)
+	assert.Equal(t, "/api", cookie.Path)
+	assert.True(t, cookie.Secure)
+	assert.False(t, cookie.HttpOnly)
+	assert.Equal(t, http.SameSiteLaxMode, cookie.SameSite)
+	assert.Equal(t, -1, cookie.MaxAge)
+	assert.True(t, cookie.Expires.Before(time.Now()))
 }
 
 func TestSetJWTCookie_TokenSignature(t *testing.T) {
