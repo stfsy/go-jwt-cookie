@@ -105,13 +105,13 @@ func TestSetJWTCookieWithMaxAge(t *testing.T) {
 	assert.NoError(t, err)
 
 	tests := []struct {
-		name             string
-		maxAge           int
-		expectedCookieTT int
+		name              string
+		maxAge            int
+		expectedCookieTTL int
 	}{
-		{name: "positive", maxAge: 120, expectedCookieTT: 120},
-		{name: "zero", maxAge: 0, expectedCookieTT: 0},
-		{name: "negative", maxAge: -30, expectedCookieTT: -1},
+		{name: "positive", maxAge: 120, expectedCookieTTL: 120},
+		{name: "zero", maxAge: 0, expectedCookieTTL: 0},
+		{name: "negative", maxAge: -30, expectedCookieTTL: -1},
 	}
 
 	for _, tt := range tests {
@@ -124,7 +124,7 @@ func TestSetJWTCookieWithMaxAge(t *testing.T) {
 
 			cookies := w.Result().Cookies()
 			assert.Len(t, cookies, 1)
-			assert.Equal(t, tt.expectedCookieTT, cookies[0].MaxAge)
+			assert.Equal(t, tt.expectedCookieTTL, cookies[0].MaxAge)
 
 			token, err := jwt.Parse(
 				cookies[0].Value,

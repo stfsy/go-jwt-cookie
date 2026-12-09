@@ -242,7 +242,8 @@ func (cm *CookieManager) SetJWTCookie(w http.ResponseWriter, r *http.Request, cu
 	return cm.SetJWTCookieWithMaxAge(w, r, customClaims, cm.maxAge)
 }
 
-// SetJWTCookieWithMaxAge creates a JWT token and sets it as an HTTP cookie using maxAge for both JWT and cookie expiration.
+// SetJWTCookieWithMaxAge creates a JWT token and sets it as an HTTP cookie using maxAge seconds
+// for both JWT and cookie expiration.
 func (cm *CookieManager) SetJWTCookieWithMaxAge(w http.ResponseWriter, r *http.Request, customClaims map[string]string, maxAge int) error {
 	// Create JWT claims with standard fields
 	now := time.Now()
