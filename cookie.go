@@ -239,6 +239,11 @@ func NewCookieManager(opts ...Option) (*CookieManager, error) {
 
 // SetJWTCookie creates a JWT token with the provided claims and sets it as an HTTP cookie
 func (cm *CookieManager) SetJWTCookie(w http.ResponseWriter, r *http.Request, customClaims map[string]string) error {
+	return cm.SetJWTCookieWithMaxAge(w, r, customClaims, cm.maxAge)
+}
+
+// SetJWTCookieWithMaxAge creates a JWT token and sets it as an HTTP cookie using maxAge for both JWT and cookie expiration.
+func (cm *CookieManager) SetJWTCookieWithMaxAge(w http.ResponseWriter, r *http.Request, customClaims map[string]string, maxAge int) error {
 	// Create JWT claims with standard fields
 	now := time.Now()
 	claims := make(jwt.MapClaims, len(customClaims)+6)
@@ -260,11 +265,11 @@ func (cm *CookieManager) SetJWTCookie(w http.ResponseWriter, r *http.Request, cu
 	}
 
 	// Re-assert server-controlled standard claims to prevent override by callers
-	claims["iat"] = now.Unix()                                             // Issued at
-	claims["nbf"] = now.Unix()                                             // Not before
-	claims["exp"] = now.Add(time.Duration(cm.maxAge) * time.Second).Unix() // Expiration time
-	claims["iss"] = cm.issuer                                              // Issuer
-	claims["aud"] = cm.audience                                            // Audience
+	claims["iat"] = now.Unix()                                          // Issued at
+	claims["nbf"] = now.Unix()                                          // Not before
+	claims["exp"] = now.Add(time.Duration(maxAge) * time.Second).Unix() // Expiration time
+	claims["iss"] = cm.issuer                                           // Issuer
+	claims["aud"] = cm.audience                                         // Audience
 	// when adding new claims, update also the preallocated map size above
 
 	// Create the JWT token
@@ -286,13 +291,30 @@ func (cm *CookieManager) SetJWTCookie(w http.ResponseWriter, r *http.Request, cu
 		Value:    tokenString,
 		Path:     cm.path,
 		Domain:   cm.domain,
-		MaxAge:   cm.maxAge,
+		MaxAge:   maxAge,
 		Secure:   cm.secure,
 		HttpOnly: cm.httpOnly,
 		SameSite: cm.sameSite,
 	}
 
 	http.SetCookie(w, cookie)
+	return nil
+}
+
+// ClearJWTCookie expires the configured JWT cookie.
+func (cm *CookieManager) ClearJWTCookie(w http.ResponseWriter) error {
+	http.SetCookie(w, &http.Cookie{
+		Name:     cm.cookieName,
+		Value:    "",
+		Path:     cm.path,
+		Domain:   cm.domain,
+		Expires:  time.Unix(1, 0).UTC(),
+		MaxAge:   -1,
+		Secure:   cm.secure,
+		HttpOnly: cm.httpOnly,
+		SameSite: cm.sameSite,
+	})
+
 	return nil
 }
 
