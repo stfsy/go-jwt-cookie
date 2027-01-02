@@ -1,6 +1,8 @@
 package jwtcookie
 
 import (
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -39,7 +41,7 @@ type CookieManager struct {
 }
 
 // NewCookieManager constructs a validated CookieManager with secure defaults:
-// Secure=true, HttpOnly=true, SameSite=Strict, Path="/", MaxAge=3600, Name="jwt_token".
+// Secure=true, HttpOnly=true, SameSite=Strict, Path="/", MaxAge=900, Name="jwt_token".
 //
 // At least one of WithIssuer or WithValidator must be supplied.
 func NewCookieManager(opts ...Option) (*CookieManager, error) {
@@ -161,7 +163,6 @@ func (cm *CookieManager) SetCookie(w http.ResponseWriter, req gojwt.IssueRequest
 		return nil, fmt.Errorf("%w: serialized Set-Cookie header exceeds %d bytes", ErrCookieTooLarge, MaxCookieBytes)
 	}
 
-	ensureNoStore(w)
 	http.SetCookie(w, cookie)
 	return issued, nil
 }
@@ -190,6 +191,9 @@ func (cm *CookieManager) ValidateRequest(r *http.Request) (*gojwt.Claims, error)
 	}
 	if len(rawToken) > MaxCookieBytes {
 		return nil, fmt.Errorf("%w: cookie value exceeds %d bytes", ErrCookieTooLarge, MaxCookieBytes)
+	}
+	if alg, ok := peekJWTAlgorithm(rawToken); ok && isOversizedCookieAlgorithm(alg) {
+		return nil, fmt.Errorf("%w: %s is not permitted for HTTP cookies", ErrUnsupportedCookieAlgorithm, alg)
 	}
 
 	claims, err := cm.validator.ValidateToken(r.Context(), rawToken)
@@ -222,7 +226,6 @@ func (cm *CookieManager) ClearCookie(w http.ResponseWriter) error {
 		Partitioned: cm.partitioned,
 	}
 
-	ensureNoStore(w)
 	http.SetCookie(w, cookie)
 	return nil
 }
@@ -237,6 +240,29 @@ func (cm *CookieManager) CookieName() string {
 
 func isOversizedCookieAlgorithm(alg string) bool {
 	return strings.HasPrefix(alg, "ML-DSA-")
+}
+
+// peekJWTAlgorithm extracts the JOSE header "alg" claim from a compact JWT without verifying
+// the signature, allowing ValidateRequest to enforce cookie-specific algorithm restrictions
+// (such as rejecting ML-DSA-*) even when the underlying go-jwt Validator uses its default
+// AllowedAlgorithms. Malformed tokens return ("", false) so go-jwt's Validator produces its
+// standard error classification.
+func peekJWTAlgorithm(rawToken string) (string, bool) {
+	firstDot := strings.IndexByte(rawToken, '.')
+	if firstDot <= 0 {
+		return "", false
+	}
+	headerJSON, err := base64.RawURLEncoding.Strict().DecodeString(rawToken[:firstDot])
+	if err != nil {
+		return "", false
+	}
+	var hdr struct {
+		Alg string `json:"alg"`
+	}
+	if err := json.Unmarshal(headerJSON, &hdr); err != nil || hdr.Alg == "" {
+		return "", false
+	}
+	return hdr.Alg, true
 }
 
 func validateCookiePrefixes(cm *CookieManager) error {
@@ -275,20 +301,6 @@ func validateCookiePrefixes(cm *CookieManager) error {
 	}
 
 	return nil
-}
-
-func ensureNoStore(w http.ResponseWriter) {
-	cc := w.Header().Get("Cache-Control")
-	for part := range strings.SplitSeq(cc, ",") {
-		if strings.EqualFold(strings.TrimSpace(part), "no-store") {
-			return
-		}
-	}
-	if cc == "" {
-		w.Header().Set("Cache-Control", "no-store")
-	} else {
-		w.Header().Set("Cache-Control", cc+", no-store")
-	}
 }
 
 // validateCookieName verifies that name is a valid RFC 6265 / RFC 2616 HTTP token.

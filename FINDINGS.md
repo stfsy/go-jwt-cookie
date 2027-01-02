@@ -22,9 +22,9 @@
 | ID | Severity | Title | Status |
 | :--- | :--- | :--- | :--- |
 | `SEC-01` | **Medium** | Case-Sensitive Cookie Prefix Validation Bypasses RFC 6265bis Case-Insensitive Browser Enforcement | `Fixed` |
-| `SEC-02` | **Medium** | Missing `Cache-Control: no-store` on `SetCookie` / `ClearCookie` Risks Session Hijacking via Shared Caches | `Fixed` |
+| `SEC-02` | **Medium** | Missing `Cache-Control: no-store` on `SetCookie` / `ClearCookie` Risks Session Hijacking via Shared Caches | `Accepted / Deferred` |
 | `SEC-03` | **Medium** | Incomplete `Domain`, `Path`, `SameSite`, and Name-Length Validation Allows Silent Attribute Dropping/Mutation by `net/http` | `Fixed` |
-| `SEC-04` | **Medium** | Asymmetric ML-DSA Rejection: Enforced on Issuer Only, Not on Validator | `Accepted / Deferred` |
+| `SEC-04` | **Medium** | Asymmetric ML-DSA Rejection: Enforced on Issuer Only, Not on Validator | `Fixed` |
 | `SEC-05` | **Low** | Exported `ErrorTypeJWT` Constant Is Unreachable in `ClassifyError` & Granular `ErrorType` Exposure Risk | `Fixed` |
 | `SEC-06` | **Low** | Unbounded `r.URL.Path` / `r.Method` / `err.Error()` in `logAuthFailure` & Unicode Line Separators | `Fixed` |
 | `SEC-07` | **Low** | `DefaultCookieName = "jwt_token"` Lacks `__Host-` Prefix | `Accepted / Deferred` |
@@ -51,15 +51,16 @@
 ---
 
 ### `SEC-02` — Missing `Cache-Control: no-store` on `SetCookie` / `ClearCookie` Risks Session Hijacking via Shared Caches
-- **Status:** `Fixed`
+- **Status:** `Accepted / Deferred`
 - **Severity:** Medium
 - **CWE:** CWE-524 (Use of Cache Containing Sensitive Information)
 - **Affected Files:**
-  - `cookie.go` (`SetCookie`, `ClearCookie`, `ensureNoStore`)
+  - `cookie.go` (`SetCookie`, `ClearCookie`)
+  - `README.md`
 - **Description & Risk:**
-  Under RFC 9111 §3, shared caches/CDNs/reverse proxies are not strictly prohibited from caching responses merely because `Set-Cookie` is present. Without `Cache-Control: no-store`, a misconfigured proxy could cache a login or token-refresh response containing a victim's session JWT cookie.
+  Under RFC 9111 §3, shared caches/CDNs/reverse proxies are not strictly prohibited from caching responses merely because `Set-Cookie` is present.
 - **Remediation:**
-  Added `ensureNoStore(w)` invoked in both `SetCookie` and `ClearCookie` before `http.SetCookie(w, cookie)`, preserving existing directives while ensuring `no-store` is present. Documented `Cache-Control: private, no-store` guidance for authenticated handlers in `README.md`.
+  By design, HTTP caching policy (`Cache-Control: no-store` / `private, no-store`) is the responsibility of the wrapping application/HTTP layer rather than mutating response cache headers inside the cookie helper. Documented explicitly in `README.md`.
 
 ---
 
@@ -77,16 +78,17 @@
 ---
 
 ### `SEC-04` — Asymmetric ML-DSA Rejection: Enforced on Issuer Only, Not on Validator
-- **Status:** `Accepted / Deferred`
+- **Status:** `Fixed`
 - **Severity:** Medium
 - **CWE:** CWE-757 / CWE-327 (Inconsistent Algorithm Policy)
 - **Affected Files:**
-  - `cookie.go` (`NewCookieManager`, `ValidateRequest`)
+  - `cookie.go` (`NewCookieManager`, `ValidateRequest`, `peekJWTAlgorithm`)
+  - `errors.go` (`ClassifyError`)
   - `README.md`
 - **Description & Risk:**
-  `NewCookieManager` rejects `ML-DSA-*` issuers because post-quantum signatures exceed browser cookie limits, but `gojwt.Validator` does not currently expose `AllowedAlgorithms()`, so a Validator-only `CookieManager` cannot fail fast on ML-DSA configuration at startup (and compact `ML-DSA-44` tokens could fit under 4096 bytes if a validator shares a JWKS and `typ` with bearer services).
+  `NewCookieManager` rejected `ML-DSA-*` issuers, but `gojwt.Validator` defaults `AllowedAlgorithms` to include `ML-DSA-*`, allowing compact `ML-DSA-44` tokens (< 4096 bytes) to pass a validator-only `CookieManager`.
 - **Remediation:**
-  Documented in `README.md` that cookie validators should explicitly configure `ValidatorConfig.AllowedAlgorithms` (excluding ML-DSA) and a dedicated `HeaderType` (e.g., `"sess+jwt"` distinct from `"at+jwt"`). Startup enforcement on `Validator` is deferred until `go-jwt` exposes `AllowedAlgorithms()`.
+  Added `peekJWTAlgorithm` in `ValidateRequest` to reject any `ML-DSA-*` JWT with `ErrUnsupportedCookieAlgorithm` before delegating to `go-jwt`, mapped `ErrUnsupportedCookieAlgorithm` to `invalid_algorithm` in `ClassifyError`, and updated the `README.md` quick-start example to set an explicit `AllowedAlgorithms` allowlist.
 
 ---
 

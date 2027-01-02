@@ -61,10 +61,11 @@ func main() {
 	}
 
 	validator, err := gojwt.NewValidator(gojwt.ValidatorConfig{
-		Issuer:      "https://auth.example.com",
-		Audience:    "example-web",
-		KeyProvider: kp,
-		HeaderType:  "sess+jwt",
+		Issuer:            "https://auth.example.com",
+		Audience:          "example-web",
+		KeyProvider:       kp,
+		HeaderType:        "sess+jwt",
+		AllowedAlgorithms: []string{"EdDSA"},
 	})
 	if err != nil {
 		log.Fatal(err)
@@ -118,7 +119,7 @@ func main() {
 - **Dedicated `HeaderType` and `AllowedAlgorithms`**: When constructing your `gojwt.Issuer` and `gojwt.Validator` for cookies, configure a cookie-specific `HeaderType` (e.g., `"sess+jwt"`, distinct from bearer `"at+jwt"`) and restrict `ValidatorConfig.AllowedAlgorithms` to classical asymmetric algorithms (`EdDSA`, `ES256`, `ES384`, `ES512`, `RS256`) so bearer tokens or post-quantum `ML-DSA-*` tokens cannot be confused with session cookies.
 - **Prefer `__Host-Http-` cookie names**: In production, name cookies with `__Host-Http-` (e.g., `"__Host-Http-session"`) to prevent sibling subdomains from tossing or shadowing session cookies.
 - **CSRF protection**: `Middleware` authenticates requests via cookies and does not verify CSRF tokens. Even with `SameSite=Strict`, sibling subdomains are same-site; when using `SameSite=Lax`/`None` or operating with untrusted subdomains, pair state-changing routes with Go's `http.CrossOriginProtection` or synchronizer CSRF tokens.
-- **Caching**: `SetCookie` and `ClearCookie` automatically ensure `Cache-Control: no-store` is set. Authenticated handlers behind `Middleware` should also set `Cache-Control: private, no-store` (or `Vary: Cookie`) when serving user-specific responses.
+- **Caching**: Wrapping applications should set `Cache-Control: no-store` on login/logout endpoints calling `SetCookie`/`ClearCookie`, and `Cache-Control: private, no-store` (or `Vary: Cookie`) on authenticated handlers behind `Middleware`.
 
 ## Migrating from v1
 

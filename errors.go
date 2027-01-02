@@ -51,6 +51,8 @@ func ClassifyError(err error) ErrorType {
 		return ErrorTypeDuplicateCookie
 	case errors.Is(err, ErrCookieTooLarge):
 		return ErrorTypeCookieTooLarge
+	case errors.Is(err, ErrUnsupportedCookieAlgorithm):
+		return ErrorType(gojwt.ErrorTypeInvalidAlgorithm)
 	case errors.Is(err, ErrValidatorNotConfigured), errors.Is(err, ErrIssuerNotConfigured), errors.Is(err, ErrInvalidConfig):
 		return ErrorTypeInternal
 	default:
