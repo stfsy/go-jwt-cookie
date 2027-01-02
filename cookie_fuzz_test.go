@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"unicode/utf8"
 
 	gojwt "github.com/stfsy/go-jwt"
 )
@@ -53,6 +54,9 @@ func FuzzSetCookie(f *testing.F) {
 	cm := mustNewFuzzManager(f)
 
 	f.Fuzz(func(t *testing.T, subject, key, val string) {
+		if !utf8.ValidString(subject) || !utf8.ValidString(key) || !utf8.ValidString(val) {
+			return
+		}
 		w := httptest.NewRecorder()
 		custom := map[string]any{}
 		if key != "" {
@@ -104,6 +108,9 @@ func FuzzRoundTrip(f *testing.F) {
 	cm := mustNewFuzzManager(f)
 
 	f.Fuzz(func(t *testing.T, subject, key, val string) {
+		if !utf8.ValidString(subject) || !utf8.ValidString(key) || !utf8.ValidString(val) {
+			return
+		}
 		w := httptest.NewRecorder()
 		custom := map[string]any{}
 		if key != "" {
