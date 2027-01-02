@@ -1,165 +1,157 @@
 package jwtcookie
 
 import (
+	"crypto"
+	"crypto/ed25519"
+	"crypto/rand"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	gojwt "github.com/stfsy/go-jwt"
 )
 
-// FuzzSetJWTCookie fuzzes the SetJWTCookie function with random inputs
-func FuzzSetJWTCookie(f *testing.F) {
-	// Seed corpus with some basic examples
-	f.Add([]byte("0123456789abcdef0123456789abcdef"), "user_id", "12345", "role", "admin")
-	f.Add([]byte("0123456789abcdef0123456789abcdee"), "email", "test@example.com", "name", "Test User")
-	f.Add([]byte("0123456789abcdef0123456789abcdff"), "a", "b", "c", "d")
-	f.Add([]byte(""), "key", "value", "", "")
+func mustNewFuzzManager(f *testing.F) *CookieManager {
+	f.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		f.Fatalf("generate ed25519 key: %v", err)
+	}
+	issuer, err := gojwt.NewIssuer(gojwt.IssuerConfig{
+		Issuer:   testIssuer,
+		Audience: testAudience,
+		KeyID:    testKeyID,
+		Signer:   priv,
+	}, gojwt.WithIssuerClock(testNow))
+	if err != nil {
+		f.Fatalf("new issuer: %v", err)
+	}
+	kp, err := gojwt.NewStaticKeyProvider(map[string]crypto.PublicKey{testKeyID: pub})
+	if err != nil {
+		f.Fatalf("new key provider: %v", err)
+	}
+	validator, err := gojwt.NewValidator(gojwt.ValidatorConfig{
+		Issuer:      testIssuer,
+		Audience:    testAudience,
+		KeyProvider: kp,
+	}, gojwt.WithValidatorClock(testNow))
+	if err != nil {
+		f.Fatalf("new validator: %v", err)
+	}
+	cm, err := NewCookieManager(WithIssuer(issuer), WithValidator(validator))
+	if err != nil {
+		f.Fatalf("new cookie manager: %v", err)
+	}
+	return cm
+}
 
-	f.Fuzz(func(t *testing.T, signingKey []byte, key1, val1, key2, val2 string) {
-		// Skip if signing key is empty or too short for HS256 (min 32)
-		if len(signingKey) < 32 {
+func FuzzSetCookie(f *testing.F) {
+	f.Add("user-123", "role", "admin")
+	f.Add("sub", "email", "test@example.com")
+	f.Add("", "k", "v")
+
+	cm := mustNewFuzzManager(f)
+
+	f.Fuzz(func(t *testing.T, subject, key, val string) {
+		w := httptest.NewRecorder()
+		custom := map[string]any{}
+		if key != "" {
+			custom[key] = val
+		}
+		_, err := cm.SetCookie(w, gojwt.IssueRequest{
+			Subject: subject,
+			Custom:  custom,
+		})
+		if err != nil {
 			return
 		}
-
-		cm, err := NewCookieManager(WithSigningKeyHMAC(signingKey, []byte("0123456789abcdef")), WithSigningMethodHS256(), WithValidationKeysHMAC([][]byte{signingKey}), WithIssuer("iss"), WithAudience("aud"))
-		if err != nil {
-			t.Skip("failed to create cookie manager")
-		}
-		w := httptest.NewRecorder()
-		r := httptest.NewRequest(http.MethodGet, "/", nil)
-
-		// Build claims map
-		claims := make(map[string]string)
-		if key1 != "" {
-			claims[key1] = val1
-		}
-		if key2 != "" {
-			claims[key2] = val2
-		}
-
-		// Test SetJWTCookie - should not panic
-		err = cm.SetJWTCookie(w, r, claims)
-
-		// We expect no error in normal operation
-		if err != nil {
-			t.Skip("Error occurred, but not a crash")
-		}
-
-		// Verify a cookie was set
 		cookies := w.Result().Cookies()
 		if len(cookies) != 1 {
-			t.Errorf("Expected 1 cookie, got %d", len(cookies))
+			t.Fatalf("expected 1 cookie, got %d", len(cookies))
+		}
+		if len(cookies[0].String()) > MaxCookieBytes {
+			t.Fatalf("cookie exceeded MaxCookieBytes: %d", len(cookies[0].String()))
 		}
 	})
 }
 
-// FuzzGetClaimsOfValid fuzzes the GetClaimsOfValid function with random inputs
-func FuzzGetClaimsOfValid(f *testing.F) {
-	// Seed corpus with some basic examples
-	f.Add([]byte("0123456789abcdef0123456789abcdef"), "jwt_token", "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c")
-	f.Add([]byte("0123456789abcdef0123456789abcdee"), "custom_token", "invalid.token.value")
-	f.Add([]byte("0123456789abcdef0123456789abcdff"), "jwt_token", "")
-	f.Add([]byte(""), "jwt_token", "some-value")
+func FuzzValidateRequest(f *testing.F) {
+	f.Add("eyJhbGciOiJFZERTQSIsInR5cCI6ImF0K2p3dCIsImtpZCI6ImtleS0xIn0.e30.sig")
+	f.Add("invalid.token.value")
+	f.Add("")
 
-	f.Fuzz(func(t *testing.T, signingKey []byte, cookieName, tokenValue string) {
-		// Skip if signing key is empty or too short for HS256 (min 32)
-		if len(signingKey) < 32 {
-			return
-		}
+	cm := mustNewFuzzManager(f)
 
-		// Skip if cookie name is empty (would use default)
-		if cookieName == "" {
-			cookieName = "jwt_token"
-		}
-
-		cm, err := NewCookieManager(
-			WithSigningKeyHMAC(signingKey, []byte("0123456789abcdef")),
-			WithSigningMethodHS256(),
-			WithValidationKeysHMAC([][]byte{signingKey}),
-			WithCookieName(cookieName),
-			WithIssuer("iss"), WithAudience("aud"),
-		)
-		if err != nil {
-			t.Skip("failed to create cookie manager")
-		}
-
-		r := httptest.NewRequest(http.MethodGet, "/", nil)
-
-		// Add cookie if token value is not empty
+	f.Fuzz(func(t *testing.T, tokenValue string) {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
 		if tokenValue != "" {
-			r.AddCookie(&http.Cookie{
-				Name:  cookieName,
+			req.AddCookie(&http.Cookie{
+				Name:  DefaultCookieName,
 				Value: tokenValue,
 			})
 		}
-
-		// Test GetClaimsOfValid - should not panic
-		claims, err := cm.GetClaimsOfValid(r)
-
-		// Most random inputs will fail validation, which is expected
-		// We're mainly testing that the function doesn't panic
+		claims, err := cm.ValidateRequest(req)
 		if err == nil && claims == nil {
-			t.Error("No error but claims is nil")
+			t.Fatal("ValidateRequest returned nil claims with nil error")
 		}
 	})
 }
 
-// FuzzRoundTrip fuzzes a round trip of setting and getting JWT cookies
 func FuzzRoundTrip(f *testing.F) {
-	// Seed corpus
-	f.Add([]byte("0123456789abcdef0123456789abcdef"), "user_id", "12345")
-	f.Add([]byte("0123456789abcdef0123456789abcdee"), "email", "test@example.com")
-	f.Add([]byte("0123456789abcdef0123456789abcdff"), "a", "b")
+	f.Add("user-1", "org", "acme")
+	f.Add("user-2", "scope", "read")
 
-	f.Fuzz(func(t *testing.T, signingKey []byte, claimKey, claimValue string) {
-		// Skip if signing key is empty or too short for HS256 (min 32)
-		if len(signingKey) < 32 {
-			return
-		}
+	cm := mustNewFuzzManager(f)
 
-		cm, err := NewCookieManager(WithSigningKeyHMAC(signingKey, []byte("0123456789abcdef")), WithSigningMethodHS256(), WithValidationKeysHMAC([][]byte{signingKey}), WithIssuer("iss"), WithAudience("aud"))
-		if err != nil {
-			t.Errorf("Failed to create cookie manager: %v", err)
-			return
-		}
-
-		// Set cookie
+	f.Fuzz(func(t *testing.T, subject, key, val string) {
 		w := httptest.NewRecorder()
-		r1 := httptest.NewRequest(http.MethodGet, "/", nil)
-
-		claims := make(map[string]string)
-		if claimKey != "" {
-			claims[claimKey] = claimValue
+		custom := map[string]any{}
+		if key != "" {
+			custom[key] = val
 		}
-
-		err = cm.SetJWTCookie(w, r1, claims)
+		issued, err := cm.SetCookie(w, gojwt.IssueRequest{
+			Subject: subject,
+			Custom:  custom,
+		})
 		if err != nil {
-			t.Skip("Error setting cookie")
+			return
 		}
-
-		// Get cookie
 		cookies := w.Result().Cookies()
 		if len(cookies) != 1 {
-			t.Skip("No cookie set")
+			t.Fatalf("expected 1 cookie, got %d", len(cookies))
 		}
 
-		// Validate cookie
-		r2 := httptest.NewRequest(http.MethodGet, "/", nil)
-		r2.AddCookie(cookies[0])
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.AddCookie(cookies[0])
 
-		retrievedClaims, err := cm.GetClaimsOfValid(r2)
+		claims, err := cm.ValidateRequest(req)
 		if err != nil {
-			t.Errorf("Failed to validate token that was just created: %v", err)
+			t.Fatalf("round-trip ValidateRequest failed: %v", err)
 		}
+		if claims.Subject != issued.Claims.Subject {
+			t.Fatalf("subject mismatch: got %q, want %q", claims.Subject, issued.Claims.Subject)
+		}
+	})
+}
 
-		// Verify the custom claim if it was set
-		if claimKey != "" {
-			if val, ok := retrievedClaims[claimKey]; ok {
-				if val != claimValue {
-					t.Errorf("Claim value mismatch: expected %s, got %v", claimValue, val)
-				}
-			} else {
-				t.Errorf("Claim %s not found in retrieved claims", claimKey)
-			}
+func FuzzRawCookieHeader(f *testing.F) {
+	f.Add("jwt_token=abc; jwt_token=def", "")
+	f.Add("jwt_token=\"a.b.c\"", "jwt_token=x.y.z")
+	f.Add("other=1; jwt_token=", "")
+
+	cm := mustNewFuzzManager(f)
+
+	f.Fuzz(func(t *testing.T, header1, header2 string) {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		if header1 != "" {
+			req.Header.Add("Cookie", header1)
+		}
+		if header2 != "" {
+			req.Header.Add("Cookie", header2)
+		}
+		claims, err := cm.ValidateRequest(req)
+		if err == nil && claims == nil {
+			t.Fatal("ValidateRequest returned nil claims with nil error")
 		}
 	})
 }

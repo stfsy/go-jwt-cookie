@@ -1,305 +1,140 @@
-# go-jwt-cookie
+# go-jwt-cookie (v2)
 
-An opinionated Go package for creating JWT tokens and setting them as HTTP cookies with configurable security options.
+An opinionated, security-hardened Go HTTP cookie transport layer built on top of [`github.com/stfsy/go-jwt`](https://github.com/stfsy/go-jwt).
 
-This library is intended to support your existing **session management**. It offers:
+All JWT cryptography, RFC 7517 JWKS key loading/rotation, JOSE header validation, and claims enforcement are delegated to `go-jwt`. This package focuses strictly on HTTP cookie security semantics:
 
-- JWT token signing with standard and custom claims
-- JWT token validation and claims extraction
-- Configurable cookie options (Secure, HttpOnly, SameSite, etc.)
-- Signing key rotation support for seamless key updates
-- Simple constructor-based configuration pattern
-
-Custom claim limitation:
-- `SetJWTCookie` currently accepts custom claims as `map[string]string` only.
-- Custom claim keys and values must be valid UTF-8 and contain only: `A-Z`, `a-z`, `0-9`, `_`, `+`, `#`, `-`.
-- Characters such as spaces, `.`, `/`, `@`, `:` and other punctuation are rejected.
-
-The library itself does not provide any **session management** mechanism for managing session metadata, invalidation, or expiration.
-
-## Why use it
-In most web applications you need to manage user sessions. Storing a session ID in a signed JWT in an HTTP-only, Secure cookie allows you to verify the integrity of the JWT directly on the server (without a database lookup). Thus, you can safely reject tampered tokens without needing to query a backend store.
-
-This approach doesn’t prevent you from storing session metadata in a database. In fact, combining both is recommended: keep a server-side session record so you can invalidate sessions, track activity, and implement logout and forced expiration. Note that JWTs are signed, not encrypted—don’t place secrets in claims.
+- **Cookie prefix enforcement** (`__Host-`, `__Secure-`, `__Host-Http-`, `__Http-`) with fail-fast startup validation
+- **Strict cookie configuration**: RFC 6265 cookie name validation, `Secure=true`, `HttpOnly=true`, `SameSite=Strict` defaults, `SameSite=None` and `Partitioned` (CHIPS) `Secure` checks, and control-character/semicolon rejection
+- **Browser 4096-byte cookie budget**: enforces `MaxCookieBytes = 4096` on serialized `Set-Cookie` headers and incoming cookies, and rejects post-quantum `ML-DSA-*` issuers whose signatures exceed browser cookie limits
+- **Duplicate cookie rejection**: rejects requests carrying multiple cookies with the same name (`ErrDuplicateCookie`) to prevent cookie-tossing / shadowing attacks
+- **Issuer / Validator separation**: configure an issuer-only manager (login service), a validator-only manager (downstream services with public JWKS), or both
+- **Safe logout & HTTP middleware**: `ClearCookie` with matching attributes and `net/http` `Middleware` attaching `*gojwt.Claims` to the request context
 
 ## Installation
 
-Use the module path shown in `go.mod`:
-
 ```bash
-go get github.com/stfsy/go-jwt-cookie
+go get github.com/stfsy/go-jwt-cookie/v2
 ```
 
-## Quick Usage
+Requires Go 1.27 or later.
 
-The simplest integration is to create a cookie manager and use it to set JWT cookies:
+## Quick Usage
 
 ```go
 package main
 
 import (
+	"crypto"
+	"crypto/ed25519"
+	"crypto/rand"
+	"fmt"
+	"log"
 	"net/http"
-	"time"
 
-	"github.com/stfsy/go-jwt-cookie"
+	gojwt "github.com/stfsy/go-jwt"
+	jwtcookie "github.com/stfsy/go-jwt-cookie/v2"
 )
 
 func main() {
-    // Create a cookie manager with secure options
-     manager := jwtcookie.NewCookieManager(
-	 	jwtcookie.WithSecure(true),
-	 	jwtcookie.WithHTTPOnly(true),
-      	// kidSalt (second argument) is required and influences deterministic KID derivation for HMAC keys.
-      	// Use a secret, random, non-empty salt consistent across instances. Minimum 16 bytes recommended (32 bytes preferred).
-      	jwtcookie.WithSigningKeyHMAC(
-      		[]byte("production-signing-key-that-is-at-least-32-bytes-long"),
-      		[]byte("0123456789abcdef"), // 16-byte salt example; prefer 32 random bytes in production
-      	),
-	 	jwtcookie.WithSigningMethod(jwt.SigningMethodHS256),
-	 	jwtcookie.WithIssuer("https://my-signing-service-url.domain"),
-	 	jwtcookie.WithAudience("https://my-validating-service-url.domain"),
-	 )
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		log.Fatal(err)
+	}
 
-	http.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
-		// Create custom claims
-		claims := map[string]string{
-			"user_id": "12345",
-			"role":    "admin",
-		}
-		// Note: claim keys/values must be valid UTF-8 and limited to [A-Za-z0-9_+#-].
+	issuer, err := gojwt.NewIssuer(gojwt.IssuerConfig{
+		Issuer:     "https://auth.example.com",
+		Audience:   "example-web",
+		KeyID:      "key-2026-01",
+		Signer:     priv,
+		HeaderType: "sess+jwt",
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
 
-		// Set JWT cookie
-		err := manager.SetJWTCookie(w, r, claims)
+	kp, err := gojwt.NewStaticKeyProvider(map[string]crypto.PublicKey{
+		"key-2026-01": pub,
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	validator, err := gojwt.NewValidator(gojwt.ValidatorConfig{
+		Issuer:      "https://auth.example.com",
+		Audience:    "example-web",
+		KeyProvider: kp,
+		HeaderType:  "sess+jwt",
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	manager, err := jwtcookie.NewCookieManager(
+		jwtcookie.WithIssuer(issuer),
+		jwtcookie.WithValidator(validator),
+		jwtcookie.WithCookieName("__Host-Http-session"),
+	)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	mw, err := jwtcookie.NewMiddleware(jwtcookie.MiddlewareConfig{
+		Manager: manager,
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /login", func(w http.ResponseWriter, r *http.Request) {
+		_, err := manager.SetCookie(w, gojwt.IssueRequest{
+			Subject: "user-123",
+			Custom:  map[string]any{"role": "admin"},
+		})
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			http.Error(w, "internal error", http.StatusInternalServerError)
 			return
 		}
-
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte("JWT cookie set successfully"))
+		w.WriteHeader(http.StatusNoContent)
 	})
 
-	http.HandleFunc("/protected", func(w http.ResponseWriter, r *http.Request) {
-		// Validate JWT and get claims
-		claims, err := manager.GetClaimsOfValid(r)
-		if err != nil {
-			http.Error(w, "Unauthorized", http.StatusUnauthorized)
-			return
-		}
-
-		userID := claims["user_id"]
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte("Welcome, user: " + userID.(string)))
+	mux.HandleFunc("POST /logout", func(w http.ResponseWriter, r *http.Request) {
+		_ = manager.ClearCookie(w)
+		w.WriteHeader(http.StatusNoContent)
 	})
 
-	http.ListenAndServe(":8080", nil)
+	mux.Handle("GET /protected", mw.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		claims, _ := gojwt.ClaimsFromContext(r.Context())
+		fmt.Fprintf(w, "hello %s", claims.Subject)
+	})))
+
+	log.Fatal(http.ListenAndServe(":8080", mux))
 }
-```
-
-## Key Rotation
-
-The library supports signing key rotation, allowing you to validate tokens signed with old keys while signing new tokens with a new key:
-
-```go
-oldKey := []byte("old-signing-key")
-newKey := []byte("new-signing-key")
-
-manager := jwtcookie.NewCookieManager(
-	// Use a secret salt of at least 16 bytes (32 preferred) and keep it consistent across instances
-	jwtcookie.WithSigningKeyHMAC(newKey, []byte("0123456789abcdef")),  // 16-byte salt example; prefer 32 random bytes in production
-	jwtcookie.WithValidationKeysHMAC([][]byte{newKey, oldKey}),  // Accept both keys for validation
- 	jwtcookie.WithSigningMethod(jwt.SigningMethodHS256),
- 	jwtcookie.WithIssuer("your-service-name"),
- 	jwtcookie.WithAudience("your-frontend-app"),
-)
-
-// New tokens will be signed with newKey
-// Old tokens signed with oldKey will still validate successfully
-```
-
-## RSA and ECDSA Examples
-
-### Using RSA Keys
-
-```go
-import (
-	"crypto/rand"
-	"crypto/rsa"
-	
-	"github.com/golang-jwt/jwt/v5"
-	"github.com/stfsy/go-jwt-cookie"
-)
-
-// Generate RSA key pair
-privateKey, _ := rsa.GenerateKey(rand.Reader, 2048)
-
-manager := jwtcookie.NewCookieManager(
-	jwtcookie.WithSigningKeyRSA(privateKey),
-	jwtcookie.WithSigningMethod(jwt.SigningMethodRS256),
-	jwtcookie.WithIssuer("your-service-name"),
-	jwtcookie.WithAudience("your-frontend-app"),
-)
-
-// For validation with public keys only
-manager := jwtcookie.NewCookieManager(
-	jwtcookie.WithSigningKeyRSA(privateKey),
-	jwtcookie.WithSigningMethod(jwt.SigningMethodRS256),
-	jwtcookie.WithValidationKeysRSA([]*rsa.PublicKey{&privateKey.PublicKey}),
-	jwtcookie.WithIssuer("your-service-name"),
-	jwtcookie.WithAudience("your-frontend-app"),
-)
-
-// Example: RSA-PSS (RSAPSS) using PS256
-// Use the RSA private key for signing with RSAPSS (PS256)
-managerPS, _ := jwtcookie.NewCookieManager(
-	jwtcookie.WithSigningKeyRSA(privateKey),
-	jwtcookie.WithSigningMethodPS256(),
-	jwtcookie.WithValidationKeysRSA([]*rsa.PublicKey{&privateKey.PublicKey}),
-	jwtcookie.WithIssuer("your-service-name"),
-	jwtcookie.WithAudience("your-frontend-app"),
-)
-```
-
-### Using ECDSA Keys
-
-```go
-import (
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
-	
-	"github.com/golang-jwt/jwt/v5"
-	"github.com/stfsy/go-jwt-cookie"
-)
-
-// Generate ECDSA key pair
-privateKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-
-manager := jwtcookie.NewCookieManager(
-	jwtcookie.WithSigningKeyECDSA(privateKey),
-	jwtcookie.WithSigningMethod(jwt.SigningMethodES256),
-	jwtcookie.WithIssuer("your-service-name"),
-	jwtcookie.WithAudience("your-frontend-app"),
-)
-```
-```
-
-## Configuration Options
-
-The cookie manager supports the following configuration options:
-
-- `WithSecure(bool)` — sets the Secure flag on the cookie (HTTPS only)
-- `WithHTTPOnly(bool)` — sets the HttpOnly flag to prevent JavaScript access
-- `WithMaxAge(int)` — sets cookie expiration in seconds
-- `WithSameSite(http.SameSite)` — sets the SameSite attribute
-- `WithDomain(string)` — sets the cookie domain
-- `WithPath(string)` — sets the cookie path
-- `WithCookieName(string)` — sets a custom cookie name
-- `WithSigningKeyHMAC([]byte, []byte)`, `WithSigningKeyRSA(*rsa.PrivateKey)`, `WithSigningKeyECDSA(*ecdsa.PrivateKey)` — typed helpers to set the signing key for signing JWTs
-	- For HMAC (HS256, HS384, HS512): use `WithSigningKeyHMAC(key, kidSalt)` where `kidSalt` is required (non-empty). The KID is derived as `base64url(HMAC-SHA256(kidSalt, key)[:16])`. Use a secret, random salt consistent across instances.
-	- For RSA (RS256, RS384, RS512, PS256, PS384, PS512): use `WithSigningKeyRSA(*rsa.PrivateKey)`
-	- For ECDSA (ES256, ES384, ES512): use `WithSigningKeyECDSA(*ecdsa.PrivateKey)`
-- `WithIssuer(string)`, `WithAudience(string)`  — required; used for iss/aud/sub claims and enforced during validation
-- `WithValidationKeysHMAC([][]byte)`, `WithValidationKeysRSA([]*rsa.PublicKey)`, `WithValidationKeysECDSA([]*ecdsa.PublicKey)` — typed helpers to set multiple keys for validation (supports key rotation)
-	- For HMAC: pass `WithValidationKeysHMAC([][]byte)`
-	- For RSA: pass `WithValidationKeysRSA([]*rsa.PublicKey)`
-	- For ECDSA: pass `WithValidationKeysECDSA([]*ecdsa.PublicKey)`
-- `WithSigningMethod(jwt.SigningMethod)` — sets the JWT signing algorithm
-  - HMAC: HS256 (default), HS384, HS512
-  - RSA: RS256, RS384, RS512, PS256, PS384, PS512
-  - ECDSA: ES256, ES384, ES512
-- `WithLeeway(time.Duration)` — optionally applies a clock-skew leeway during validation for `exp`/`nbf`/`iat` claims. If unset or <= 0, no leeway is applied. Example: `WithLeeway(30*time.Second)`.
-- `WithTimeFunc(func() time.Time)` — optionally injects a custom time source for validation (useful for tests or controlled environments). When not provided, the default time source is used.
-
-## Testing
-
-Unit tests are provided and can be run with:
-
-```bash
-go test ./...
-```
-
-Or use the included test script:
-
-```bash
-./test.sh
-```
-
-## Fuzzing
-
-Fuzz tests are provided to ensure robustness. Run them with:
-
-```bash
-./fuzz.sh
 ```
 
 ## Security Considerations
 
-- Always use `WithSecure(true)` in production to ensure cookies are only sent over HTTPS
-- Use `WithHTTPOnly(true)` to prevent XSS attacks from accessing the token
-- Consider using `WithSameSite(http.SameSiteStrictMode)` to prevent CSRF attacks
-- Use a strong signing key for signing JWT tokens
-- Use `WithSigningMethod()` to select an appropriate algorithm (HS256, HS384, HS512; or RS*/PS*/ES*)
-- Provide `WithIssuer`, `WithAudience` and keep them consistent across services; tokens lacking these claims will be rejected.
-- For HMAC, ensure keys meet minimum sizes (HS256: 32 bytes, HS384: 48 bytes, HS512: 64 bytes)
-- Account for clock skew between services. Consider configuring a small leeway (e.g., 30s) via `WithLeeway(30*time.Second)`.
-- Custom claims are restricted to string keys/values with valid UTF-8 and character set `[A-Za-z0-9_+#-]`.
+- **Dedicated `HeaderType` and `AllowedAlgorithms`**: When constructing your `gojwt.Issuer` and `gojwt.Validator` for cookies, configure a cookie-specific `HeaderType` (e.g., `"sess+jwt"`, distinct from bearer `"at+jwt"`) and restrict `ValidatorConfig.AllowedAlgorithms` to classical asymmetric algorithms (`EdDSA`, `ES256`, `ES384`, `ES512`, `RS256`) so bearer tokens or post-quantum `ML-DSA-*` tokens cannot be confused with session cookies.
+- **Prefer `__Host-Http-` cookie names**: In production, name cookies with `__Host-Http-` (e.g., `"__Host-Http-session"`) to prevent sibling subdomains from tossing or shadowing session cookies.
+- **CSRF protection**: `Middleware` authenticates requests via cookies and does not verify CSRF tokens. Even with `SameSite=Strict`, sibling subdomains are same-site; when using `SameSite=Lax`/`None` or operating with untrusted subdomains, pair state-changing routes with Go's `http.CrossOriginProtection` or synchronizer CSRF tokens.
+- **Caching**: `SetCookie` and `ClearCookie` automatically ensure `Cache-Control: no-store` is set. Authenticated handlers behind `Middleware` should also set `Cache-Control: private, no-store` (or `Vary: Cookie`) when serving user-specific responses.
 
-### Cookie name prefixes
+## Migrating from v1
 
-This library enforces standard cookie prefix semantics when the cookie name uses these prefixes: 
-- `__Host-<name>`: cookie must be set with `Secure=true`, `Path=/`, and without a `Domain` attribute. Conflicting options (`WithDomain`, `WithSecure(false)`, `WithPath` other than `"/"`) cause `NewCookieManager` to return an error.
-- `__Secure-<name>`: cookie is always set with `Secure=true`. `Domain` and `Path` remain as configured.
-- `__Host-Http-<name>`: same as `__Host-` (rejects conflicting options) and also forces `HttpOnly=true`.
-- `__Http-<name>`: forces `HttpOnly=true` and `Secure=true`.
+- **Module path**: update imports to `github.com/stfsy/go-jwt-cookie/v2`.
+- **Asymmetric only**: HMAC (`HS*`), `RS384`/`RS512`, and `PS*` are removed in favor of `go-jwt`'s asymmetric algorithms (`EdDSA`, `ES256`, `ES384`, `ES512`, `RS256`).
+- **Configuration**: pass `*gojwt.Issuer` (`WithIssuer`) and/or `*gojwt.Validator` (`WithValidator`) instead of raw signing/validation keys, leeway, and clock options.
+- **Wire format**: tokens now include `typ`, `sub`, and `jti` per `go-jwt`. Existing v1 cookies will fail validation after upgrading.
+- **Cookie prefixes**: conflicting options (e.g., `WithSecure(false)` with `__Secure-` or `WithHTTPOnly(false)` with `__Http-`) now fail fast at construction instead of being silently overridden.
 
-Example (`__Host-`):
+## Testing & Linting
 
-```go
-manager, err := jwtcookie.NewCookieManager(
-	jwtcookie.WithCookieName("__Host-session"),
-	// Note: passing WithDomain, WithSecure(false), or WithPath != "/" will return an error
-	// ... signing method/keys, iss/aud, validation keys
-)
+```bash
+./test.sh
+./fuzz.sh
+./lint.sh
 ```
-
-Example (`__Secure-`):
-Example (`__Host-Http-`):
-
-```go
-manager, err := jwtcookie.NewCookieManager(
-	jwtcookie.WithCookieName("__Host-Http-session"),
-	// HttpOnly forced true; Secure true, Path=/, Domain cleared
-)
-```
-
-Example (`__Http-`):
-
-```go
-manager, err := jwtcookie.NewCookieManager(
-	jwtcookie.WithCookieName("__Http-session"),
-	// HttpOnly and Secure forced true; Domain/Path unchanged
-)
-```
-
-```go
-manager, err := jwtcookie.NewCookieManager(
-	jwtcookie.WithCookieName("__Secure-session"),
-	jwtcookie.WithSecure(false),         // will be set to true
-	jwtcookie.WithDomain("example.com"), // domain won't be set even though provided
-	jwtcookie.WithPath("/sub"),          // will be set to "/"
-	// ... signing method/keys, iss/aud, validation keys
-)
-```
-
-See [MDN Web Docs on Cookie Prefixes](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Set-Cookie#cookie_prefixes) for more details.
-
-## Contributing
-
-1. Fork the repository and create a branch.
-2. Run tests and linters locally using `test.sh` and `lint.sh`.
-3. Make a small, focused change with corresponding tests.
-4. Open a PR with a clear description.
 
 ## License
 

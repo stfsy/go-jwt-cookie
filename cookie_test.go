@@ -1,567 +1,564 @@
 package jwtcookie
 
 import (
+	"bytes"
+	"context"
+	"crypto"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
+	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
-	"github.com/golang-jwt/jwt/v5"
+	gojwt "github.com/stfsy/go-jwt"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
-func TestNewCookieManager_Defaults(t *testing.T) {
-	assert := assert.New(t)
+const (
+	testIssuer   = "https://auth.example.com"
+	testAudience = "example-web"
+	testKeyID    = "key-2026-01"
+)
 
-	signingKey := []byte("0123456789abcdef0123456789abcdef") // 32 bytes
-	cm, err := NewCookieManager(
-		WithSigningKeyHMAC(signingKey, []byte("0123456789abcdef")), // example salt (16 bytes)
-		WithSigningMethodHS256(),
-		WithValidationKeysHMAC([][]byte{signingKey}),
-		WithIssuer("iss"), WithAudience("aud"),
-	)
-	assert.NoError(err)
-
-	assert.True(cm.secure)
-	assert.True(cm.httpOnly)
-	assert.Equal(3600, cm.maxAge)
-	assert.Equal(http.SameSiteStrictMode, cm.sameSite)
-	assert.Equal("/", cm.path)
-	assert.Equal("jwt_token", cm.cookieName)
-	assert.Equal(signingKey, cm.signingKey)
-	assert.Equal(jwt.SigningMethodHS256, cm.signingMethod)
+func testNow() time.Time {
+	return time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
 }
 
-func TestSetJWTCookie_NilCustomClaims(t *testing.T) {
-	assert := assert.New(t)
+func newEd25519IssuerAndValidator(t *testing.T, nowFn func() time.Time) (*gojwt.Issuer, *gojwt.Validator) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
 
-	signingKey := []byte("0123456789abcdef0123456789abcdef") // 32 bytes
-	cm, err := NewCookieManager(WithSigningKeyHMAC(signingKey, []byte("0123456789abcdef")), WithSigningMethodHS256(), WithValidationKeysHMAC([][]byte{signingKey}), WithIssuer("iss"), WithAudience("aud"))
-	assert.NoError(err)
+	issuer, err := gojwt.NewIssuer(gojwt.IssuerConfig{
+		Issuer:     testIssuer,
+		Audience:   testAudience,
+		KeyID:      testKeyID,
+		Signer:     priv,
+		HeaderType: "sess+jwt",
+	}, gojwt.WithIssuerClock(nowFn))
+	require.NoError(t, err)
 
-	w := httptest.NewRecorder()
-	r := httptest.NewRequest(http.MethodGet, "/", nil)
-
-	err = cm.SetJWTCookie(w, r, nil)
-	assert.NoError(err)
-
-	cookies := w.Result().Cookies()
-	assert.Len(cookies, 1)
-	assert.NotEmpty(cookies[0].Value)
-}
-
-func TestSetJWTCookie_CustomCookieOptions(t *testing.T) {
-	assert := assert.New(t)
-
-	signingKey := []byte("0123456789abcdef0123456789abcdef") // 32 bytes
-	cm, err := NewCookieManager(
-		WithSecure(true),
-		WithHTTPOnly(false),
-		WithMaxAge(1800),
-		WithSameSite(http.SameSiteStrictMode),
-		WithDomain("example.com"),
-		WithPath("/api"),
-		WithCookieName("custom_jwt"),
-		WithSigningKeyHMAC(signingKey, []byte("0123456789abcdef")),
-		WithSigningMethodHS256(),
-		WithValidationKeysHMAC([][]byte{signingKey}),
-		WithIssuer("iss"), WithAudience("aud"),
-	)
-	assert.NoError(err)
-
-	w := httptest.NewRecorder()
-	r := httptest.NewRequest(http.MethodGet, "/", nil)
-
-	err = cm.SetJWTCookie(w, r, map[string]string{"test": "value"})
-	assert.NoError(err)
-
-	cookies := w.Result().Cookies()
-	assert.Len(cookies, 1)
-
-	cookie := cookies[0]
-	assert.Equal("custom_jwt", cookie.Name)
-	assert.True(cookie.Secure)
-	assert.False(cookie.HttpOnly)
-	assert.Equal(1800, cookie.MaxAge)
-	assert.Equal(http.SameSiteStrictMode, cookie.SameSite)
-	assert.Equal("example.com", cookie.Domain)
-	assert.Equal("/api", cookie.Path)
-}
-
-func TestSetJWTCookie_TokenSignature(t *testing.T) {
-	assert := assert.New(t)
-
-	signingKey1 := []byte("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") // 32 bytes
-	signingKey2 := []byte("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb") // 32 bytes
-	cm1, err := NewCookieManager(WithSigningKeyHMAC(signingKey1, []byte("0123456789abcdef")), WithSigningMethodHS256(), WithValidationKeysHMAC([][]byte{signingKey1}), WithIssuer("iss"), WithAudience("aud"))
-	assert.NoError(err)
-
-	w1 := httptest.NewRecorder()
-	r1 := httptest.NewRequest(http.MethodGet, "/", nil)
-
-	err = cm1.SetJWTCookie(w1, r1, map[string]string{"user": "test"})
-	assert.NoError(err)
-
-	token1 := w1.Result().Cookies()[0].Value
-
-	// Token signed with signingKey1 should be valid with signingKey1
-	parsedToken1, err := jwt.Parse(token1, func(token *jwt.Token) (any, error) {
-		return signingKey1, nil
+	kp, err := gojwt.NewStaticKeyProvider(map[string]crypto.PublicKey{
+		testKeyID: pub,
 	})
-	assert.NoError(err)
-	assert.True(parsedToken1.Valid)
+	require.NoError(t, err)
 
-	// Token signed with signingKey1 should NOT be valid with signingKey2
-	parsedToken2, err := jwt.Parse(token1, func(token *jwt.Token) (any, error) {
-		return signingKey2, nil
-	})
-	assert.Error(err)
-	if parsedToken2 != nil {
-		assert.False(parsedToken2.Valid)
-	}
+	validator, err := gojwt.NewValidator(gojwt.ValidatorConfig{
+		Issuer:      testIssuer,
+		Audience:    testAudience,
+		KeyProvider: kp,
+		HeaderType:  "sess+jwt",
+	}, gojwt.WithValidatorClock(nowFn))
+	require.NoError(t, err)
+
+	return issuer, validator
 }
 
-func TestGetClaimsOfValid_Success(t *testing.T) {
-	assert := assert.New(t)
+func TestNewCookieManager_DefaultsAndValidation(t *testing.T) {
+	issuer, validator := newEd25519IssuerAndValidator(t, testNow)
 
-	signingKey := []byte("0123456789abcdef0123456789abcdef") // 32 bytes
-	cm, err := NewCookieManager(WithSigningKeyHMAC(signingKey, []byte("0123456789abcdef")), WithSigningMethodHS256(), WithValidationKeysHMAC([][]byte{signingKey}), WithIssuer("iss"), WithAudience("aud"))
-	assert.NoError(err)
-
-	// First, set a JWT cookie
-	w := httptest.NewRecorder()
-	r := httptest.NewRequest(http.MethodGet, "/", nil)
-
-	customClaims := map[string]string{
-		"user_id": "12345",
-		"role":    "admin",
-	}
-
-	err = cm.SetJWTCookie(w, r, customClaims)
-	assert.NoError(err)
-
-	// Get the cookie from the response
-	cookies := w.Result().Cookies()
-	assert.Len(cookies, 1)
-
-	// Create a new request with the cookie
-	r2 := httptest.NewRequest(http.MethodGet, "/", nil)
-	r2.AddCookie(cookies[0])
-
-	// Validate and get claims
-	claims, err := cm.GetClaimsOfValid(r2)
-	assert.NoError(err)
-	assert.NotNil(claims)
-
-	// Verify custom claims
-	assert.Equal("12345", claims["user_id"])
-	assert.Equal("admin", claims["role"])
-
-	// Verify standard claims exist
-	assert.NotNil(claims["iat"])
-	assert.NotNil(claims["exp"])
-	assert.NotNil(claims["nbf"])
-	// Verify identity claims exist
-	assert.Equal("iss", claims["iss"])
-	assert.Equal("aud", claims["aud"])
-}
-
-func TestGetClaimsOfValid_NoCookie(t *testing.T) {
-	assert := assert.New(t)
-
-	signingKey := []byte("0123456789abcdef0123456789abcdef") // 32 bytes
-	cm, err := NewCookieManager(WithSigningKeyHMAC(signingKey, []byte("0123456789abcdef")), WithSigningMethodHS256(), WithValidationKeysHMAC([][]byte{signingKey}), WithIssuer("iss"), WithAudience("aud"))
-	assert.NoError(err)
-	r := httptest.NewRequest(http.MethodGet, "/", nil)
-
-	claims, err := cm.GetClaimsOfValid(r)
-	assert.Error(err)
-	assert.Nil(claims)
-	assert.Contains(err.Error(), "failed to get cookie")
-}
-
-func TestGetClaimsOfValid_InvalidToken(t *testing.T) {
-	assert := assert.New(t)
-
-	cm, err := NewCookieManager(WithSigningKeyHMAC([]byte("0123456789abcdef0123456789abcdef"), []byte("0123456789abcdef")), WithSigningMethodHS256(), WithValidationKeysHMAC([][]byte{[]byte("0123456789abcdef0123456789abcdef")}), WithIssuer("iss"), WithAudience("aud"))
-	assert.NoError(err)
-	r := httptest.NewRequest(http.MethodGet, "/", nil)
-
-	// Add a cookie with an invalid token
-	r.AddCookie(&http.Cookie{
-		Name:  "jwt_token",
-		Value: "invalid.token.here",
+	t.Run("requires issuer or validator", func(t *testing.T) {
+		_, err := NewCookieManager()
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrInvalidConfig)
 	})
 
-	claims, err := cm.GetClaimsOfValid(r)
-	assert.Error(err)
-	assert.Nil(claims)
-}
+	t.Run("issuer only", func(t *testing.T) {
+		cm, err := NewCookieManager(WithIssuer(issuer))
+		require.NoError(t, err)
+		assert.Equal(t, DefaultCookieName, cm.CookieName())
 
-func TestGetClaimsOfValid_WrongSecretKey(t *testing.T) {
-	assert := assert.New(t)
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		_, err = cm.ValidateRequest(req)
+		assert.ErrorIs(t, err, ErrValidatorNotConfigured)
+	})
 
-	signingKey1 := []byte("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") // 32 bytes
-	signingKey2 := []byte("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb") // 32 bytes
-
-	cm1, err := NewCookieManager(WithSigningKeyHMAC(signingKey1, []byte("0123456789abcdef")), WithSigningMethodHS256(), WithValidationKeysHMAC([][]byte{signingKey1}), WithIssuer("iss"), WithAudience("aud"))
-	assert.NoError(err)
-	w := httptest.NewRecorder()
-	r := httptest.NewRequest(http.MethodGet, "/", nil)
-
-	err = cm1.SetJWTCookie(w, r, map[string]string{"user": "test"})
-	assert.NoError(err)
-
-	cookies := w.Result().Cookies()
-	assert.Len(cookies, 1)
-
-	// Try to validate with signingKey2
-	cm2, err := NewCookieManager(WithSigningKeyHMAC(signingKey2, []byte("0123456789abcdef")), WithSigningMethodHS256(), WithValidationKeysHMAC([][]byte{signingKey2}), WithIssuer("iss"), WithAudience("aud"))
-	assert.NoError(err)
-
-	r2 := httptest.NewRequest(http.MethodGet, "/", nil)
-	r2.AddCookie(cookies[0])
-
-	claims, err := cm2.GetClaimsOfValid(r2)
-	assert.Error(err)
-	assert.Nil(claims)
-}
-
-func TestGetClaimsOfValid_KeyRotation(t *testing.T) {
-	assert := assert.New(t)
-
-	oldKey := []byte("cccccccccccccccccccccccccccccccc") // 32 bytes
-	newKey := []byte("dddddddddddddddddddddddddddddddd") // 32 bytes
-
-	// Create token with old key
-	cm1, err := NewCookieManager(WithSigningKeyHMAC(oldKey, []byte("0123456789abcdef")), WithSigningMethodHS256(), WithValidationKeysHMAC([][]byte{oldKey}), WithIssuer("iss"), WithAudience("aud"))
-	assert.NoError(err)
-	w := httptest.NewRecorder()
-	r := httptest.NewRequest(http.MethodGet, "/", nil)
-
-	customClaims := map[string]string{
-		"user_id": "12345",
-		"role":    "admin",
-	}
-
-	err = cm1.SetJWTCookie(w, r, customClaims)
-	assert.NoError(err)
-
-	cookies := w.Result().Cookies()
-	assert.Len(cookies, 1)
-
-	// Validate with both old and new keys (key rotation scenario)
-	cm2, err := NewCookieManager(
-		WithSigningKeyHMAC(newKey, []byte("0123456789abcdef")), // New key for signing
-		WithSigningMethodHS256(),
-		WithValidationKeysHMAC([][]byte{newKey, oldKey}), // Accept both keys for validation
-		WithIssuer("iss"), WithAudience("aud"),
-	)
-	assert.NoError(err)
-
-	r2 := httptest.NewRequest(http.MethodGet, "/", nil)
-	r2.AddCookie(cookies[0])
-
-	// Should successfully validate with old key
-	claims, err := cm2.GetClaimsOfValid(r2)
-	assert.NoError(err)
-	assert.NotNil(claims)
-
-	assert.Equal("12345", claims["user_id"])
-	assert.Equal("admin", claims["role"])
-}
-
-func TestGetClaimsOfValid_MultipleValidationKeys(t *testing.T) {
-	assert := assert.New(t)
-
-	key1 := []byte("11111111111111111111111111111111") // 32 bytes
-	key2 := []byte("22222222222222222222222222222222") // 32 bytes
-	key3 := []byte("33333333333333333333333333333333") // 32 bytes
-
-	// Create token with key2
-	cm1, err := NewCookieManager(WithSigningKeyHMAC(key2, []byte("0123456789abcdef")), WithSigningMethodHS256(), WithValidationKeysHMAC([][]byte{key2}), WithIssuer("iss"), WithAudience("aud"))
-	assert.NoError(err)
-	w := httptest.NewRecorder()
-	r := httptest.NewRequest(http.MethodGet, "/", nil)
-
-	customClaims := map[string]string{
-		"user_id": "67890",
-	}
-
-	err = cm1.SetJWTCookie(w, r, customClaims)
-	assert.NoError(err)
-
-	cookies := w.Result().Cookies()
-	assert.Len(cookies, 1)
-
-	// Validate with multiple keys including key2
-	cm2, err := NewCookieManager(
-		WithSigningKeyHMAC(key3, []byte("0123456789abcdef")),
-		WithSigningMethodHS256(),
-		WithValidationKeysHMAC([][]byte{key1, key2, key3}),
-		WithIssuer("iss"), WithAudience("aud"),
-	)
-	assert.NoError(err)
-
-	r2 := httptest.NewRequest(http.MethodGet, "/", nil)
-	r2.AddCookie(cookies[0])
-
-	// Should successfully validate with key2 (second in the list)
-	claims, err := cm2.GetClaimsOfValid(r2)
-	assert.NoError(err)
-	assert.NotNil(claims)
-
-	assert.Equal("67890", claims["user_id"])
-}
-
-func TestGetClaimsOfValid_UsesSigningKeyWhenNoValidationKeys(t *testing.T) {
-	assert := assert.New(t)
-
-	signingKey := []byte("0123456789abcdef0123456789abcdef") // 32 bytes
-	cm, err := NewCookieManager(WithSigningKeyHMAC(signingKey, []byte("0123456789abcdef")), WithSigningMethodHS256(), WithValidationKeysHMAC([][]byte{signingKey}), WithIssuer("iss"), WithAudience("aud"))
-	assert.NoError(err)
-
-	// Create and set token
-	w := httptest.NewRecorder()
-	r := httptest.NewRequest(http.MethodGet, "/", nil)
-
-	customClaims := map[string]string{
-		"user_id": "11111",
-	}
-
-	err = cm.SetJWTCookie(w, r, customClaims)
-	assert.NoError(err)
-
-	cookies := w.Result().Cookies()
-	assert.Len(cookies, 1)
-
-	// Validate - should use signing key
-	r2 := httptest.NewRequest(http.MethodGet, "/", nil)
-	r2.AddCookie(cookies[0])
-
-	claims, err := cm.GetClaimsOfValid(r2)
-	assert.NoError(err)
-	assert.NotNil(claims)
-
-	assert.Equal("11111", claims["user_id"])
-}
-
-func TestSetJWTCookie_ConfigurableSigningMethod(t *testing.T) {
-	assert := assert.New(t)
-
-	tests := []struct {
-		name    string
-		method  jwt.SigningMethod
-		wantAlg string
-	}{
-		{"HS256", jwt.SigningMethodHS256, "HS256"},
-		{"HS384", jwt.SigningMethodHS384, "HS384"},
-		{"HS512", jwt.SigningMethodHS512, "HS512"},
-	}
-
-	for _, tt := range tests {
-		// Choose a key length appropriate for the algorithm
-		var key []byte
-		switch tt.method {
-		case jwt.SigningMethodHS256:
-			key = []byte("0123456789abcdef0123456789abcdef") // 32 bytes
-		case jwt.SigningMethodHS384:
-			key = []byte("0123456789abcdef0123456789abcdef0123456789abcdef") // 48 bytes
-		case jwt.SigningMethodHS512:
-			key = []byte("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") // 64 bytes
-		}
-		cm, err := NewCookieManager(WithSigningKeyHMAC(key, []byte("0123456789abcdef")), WithSigningMethod(tt.method), WithValidationKeysHMAC([][]byte{key}), WithIssuer("iss"), WithAudience("aud"))
-		assert.NoError(err)
+	t.Run("validator only", func(t *testing.T) {
+		cm, err := NewCookieManager(WithValidator(validator))
+		require.NoError(t, err)
 
 		w := httptest.NewRecorder()
-		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		_, err = cm.SetCookie(w, gojwt.IssueRequest{Subject: "user-1"})
+		assert.ErrorIs(t, err, ErrIssuerNotConfigured)
+	})
 
-		err = cm.SetJWTCookie(w, r, map[string]string{"alg": tt.wantAlg})
-		assert.NoError(err)
+	t.Run("rejects negative max age", func(t *testing.T) {
+		_, err := NewCookieManager(WithIssuer(issuer), WithMaxAge(-1))
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrInvalidConfig)
+	})
 
-		token, err := jwt.Parse(w.Result().Cookies()[0].Value, func(token *jwt.Token) (any, error) { return key, nil })
-		assert.NoError(err)
-		assert.Equal(tt.wantAlg, token.Header["alg"])
+	t.Run("allows zero max age for session cookies", func(t *testing.T) {
+		cm, err := NewCookieManager(WithIssuer(issuer), WithMaxAge(0))
+		require.NoError(t, err)
+
+		w := httptest.NewRecorder()
+		_, err = cm.SetCookie(w, gojwt.IssueRequest{Subject: "user-1"})
+		require.NoError(t, err)
+		cookies := w.Result().Cookies()
+		require.Len(t, cookies, 1)
+		assert.Equal(t, 0, cookies[0].MaxAge)
+	})
+
+	t.Run("rejects SameSiteNone without Secure", func(t *testing.T) {
+		_, err := NewCookieManager(
+			WithIssuer(issuer),
+			WithSameSite(http.SameSiteNoneMode),
+			WithSecure(false),
+		)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrInvalidConfig)
+	})
+
+	t.Run("rejects Partitioned without Secure", func(t *testing.T) {
+		_, err := NewCookieManager(
+			WithIssuer(issuer),
+			WithPartitioned(true),
+			WithSecure(false),
+		)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrInvalidConfig)
+	})
+
+	t.Run("rejects invalid cookie names", func(t *testing.T) {
+		for _, bad := range []string{"", "bad name", "bad;name", "bad=name", "bad\r\nname", "bad,name"} {
+			_, err := NewCookieManager(WithIssuer(issuer), WithCookieName(bad))
+			require.Error(t, err, "expected error for cookie name %q", bad)
+			assert.ErrorIs(t, err, ErrInvalidConfig)
+		}
+	})
+
+	t.Run("rejects control chars or semicolon in domain and path", func(t *testing.T) {
+		_, err := NewCookieManager(WithIssuer(issuer), WithDomain("example.com;evil"))
+		assert.ErrorIs(t, err, ErrInvalidConfig)
+
+		_, err = NewCookieManager(WithIssuer(issuer), WithPath("/app\r\n"))
+		assert.ErrorIs(t, err, ErrInvalidConfig)
+	})
+
+	t.Run("rejects relative path, invalid domain, invalid SameSite, and oversized attributes", func(t *testing.T) {
+		_, err := NewCookieManager(WithIssuer(issuer), WithPath("api"))
+		assert.ErrorIs(t, err, ErrInvalidConfig)
+
+		_, err = NewCookieManager(WithIssuer(issuer), WithDomain("example.com:8080"))
+		assert.ErrorIs(t, err, ErrInvalidConfig)
+
+		_, err = NewCookieManager(WithIssuer(issuer), WithSameSite(http.SameSite(99)))
+		assert.ErrorIs(t, err, ErrInvalidConfig)
+
+		_, err = NewCookieManager(WithIssuer(issuer), WithCookieName(strings.Repeat("a", MaxCookieBytes)))
+		assert.ErrorIs(t, err, ErrInvalidConfig)
+	})
+
+	t.Run("WithMaxAgeFromToken aligns cookie Max-Age with token TTL", func(t *testing.T) {
+		cm, err := NewCookieManager(WithIssuer(issuer), WithMaxAgeFromToken())
+		require.NoError(t, err)
+
+		w := httptest.NewRecorder()
+		_, err = cm.SetCookie(w, gojwt.IssueRequest{Subject: "user-1", TTL: 30 * time.Minute})
+		require.NoError(t, err)
+		cookies := w.Result().Cookies()
+		require.Len(t, cookies, 1)
+		assert.Equal(t, 1800, cookies[0].MaxAge)
+	})
+
+	t.Run("rejects ML-DSA issuer for cookies", func(t *testing.T) {
+		priv, err := mldsa.GenerateKey(mldsa.MLDSA44())
+		require.NoError(t, err)
+
+		pqcIssuer, err := gojwt.NewIssuer(gojwt.IssuerConfig{
+			Issuer:   testIssuer,
+			Audience: testAudience,
+			KeyID:    "pqc-1",
+			Signer:   priv,
+		})
+		require.NoError(t, err)
+
+		_, err = NewCookieManager(WithIssuer(pqcIssuer))
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrUnsupportedCookieAlgorithm)
+	})
+}
+
+func TestCookieRoundTrip_Algorithms(t *testing.T) {
+	edPub, edPriv, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+
+	ecPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+
+	rsaPriv, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+
+	cases := []struct {
+		name   string
+		signer crypto.Signer
+		pub    crypto.PublicKey
+	}{
+		{"EdDSA", edPriv, edPub},
+		{"ES256", ecPriv, &ecPriv.PublicKey},
+		{"RS256", rsaPriv, &rsaPriv.PublicKey},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			issuer, err := gojwt.NewIssuer(gojwt.IssuerConfig{
+				Issuer:     testIssuer,
+				Audience:   testAudience,
+				KeyID:      testKeyID,
+				Signer:     tc.signer,
+				HeaderType: "sess+jwt",
+			}, gojwt.WithIssuerClock(testNow))
+			require.NoError(t, err)
+
+			kp, err := gojwt.NewStaticKeyProvider(map[string]crypto.PublicKey{testKeyID: tc.pub})
+			require.NoError(t, err)
+
+			validator, err := gojwt.NewValidator(gojwt.ValidatorConfig{
+				Issuer:      testIssuer,
+				Audience:    testAudience,
+				KeyProvider: kp,
+				HeaderType:  "sess+jwt",
+			}, gojwt.WithValidatorClock(testNow))
+			require.NoError(t, err)
+
+			cm, err := NewCookieManager(
+				WithIssuer(issuer),
+				WithValidator(validator),
+				WithCookieName("__Host-session"),
+				WithPartitioned(true),
+			)
+			require.NoError(t, err)
+
+			w := httptest.NewRecorder()
+			issued, err := cm.SetCookie(w, gojwt.IssueRequest{
+				Subject: "user-42",
+				Custom:  map[string]any{"role": "admin"},
+			})
+			require.NoError(t, err)
+			require.NotNil(t, issued)
+			assert.Equal(t, "user-42", issued.Claims.Subject)
+
+			cookies := w.Result().Cookies()
+			require.Len(t, cookies, 1)
+			c := cookies[0]
+			assert.Equal(t, "__Host-session", c.Name)
+			assert.True(t, c.Secure)
+			assert.True(t, c.HttpOnly)
+			assert.True(t, c.Partitioned)
+			assert.Equal(t, http.SameSiteStrictMode, c.SameSite)
+			assert.Equal(t, "/", c.Path)
+			assert.Equal(t, "", c.Domain)
+
+			req := httptest.NewRequest(http.MethodGet, "/protected", nil)
+			req.AddCookie(c)
+
+			claims, err := cm.ValidateRequest(req)
+			require.NoError(t, err)
+			assert.Equal(t, "user-42", claims.Subject)
+			assert.Equal(t, issued.Claims.ID, claims.ID)
+			role, ok := claims.GetString("role")
+			assert.True(t, ok)
+			assert.Equal(t, "admin", role)
+		})
 	}
 }
 
-func TestSetJWTCookie_RSAAlgorithm(t *testing.T) {
-	assert := assert.New(t)
+func TestValidateRequest_SecurityEdgeCases(t *testing.T) {
+	issuer, validator := newEd25519IssuerAndValidator(t, testNow)
+	cm, err := NewCookieManager(WithIssuer(issuer), WithValidator(validator))
+	require.NoError(t, err)
 
-	// Generate RSA key pair for testing (1024-bit for faster tests)
-	privateKey, err := rsa.GenerateKey(rand.Reader, 1024)
-	assert.NoError(err)
+	t.Run("missing cookie", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		_, err := cm.ValidateRequest(req)
+		assert.ErrorIs(t, err, ErrMissingCookie)
+		assert.Equal(t, ErrorTypeMissingCookie, ClassifyError(err))
+	})
 
-	cm, err := NewCookieManager(
-		WithSigningKeyRSA(privateKey),
-		WithSigningMethodRS256(),
-		WithValidationKeysRSA([]*rsa.PublicKey{&privateKey.PublicKey}),
-		WithIssuer("iss"), WithAudience("aud"),
-	)
-	assert.NoError(err)
+	t.Run("empty cookie value", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.AddCookie(&http.Cookie{Name: DefaultCookieName, Value: ""})
+		_, err := cm.ValidateRequest(req)
+		assert.ErrorIs(t, err, ErrMissingCookie)
+	})
 
-	w := httptest.NewRecorder()
-	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	t.Run("duplicate cookie rejected", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		issued, err := cm.SetCookie(w, gojwt.IssueRequest{Subject: "user-1"})
+		require.NoError(t, err)
 
-	customClaims := map[string]string{"user_id": "rsa-test", "alg": "RS256"}
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.AddCookie(&http.Cookie{Name: DefaultCookieName, Value: issued.Token})
+		req.AddCookie(&http.Cookie{Name: DefaultCookieName, Value: issued.Token})
 
-	err = cm.SetJWTCookie(w, r, customClaims)
-	assert.NoError(err)
+		_, err = cm.ValidateRequest(req)
+		assert.ErrorIs(t, err, ErrDuplicateCookie)
+		assert.Equal(t, ErrorTypeDuplicateCookie, ClassifyError(err))
+	})
 
-	cookies := w.Result().Cookies()
-	assert.Len(cookies, 1)
+	t.Run("oversized incoming cookie rejected before jwt parsing", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.AddCookie(&http.Cookie{Name: DefaultCookieName, Value: strings.Repeat("a", MaxCookieBytes+1)})
 
-	token, err := jwt.Parse(cookies[0].Value, func(token *jwt.Token) (any, error) { return &privateKey.PublicKey, nil })
-	assert.NoError(err)
-	assert.True(token.Valid)
-	assert.Equal("RS256", token.Header["alg"])
+		_, err := cm.ValidateRequest(req)
+		assert.ErrorIs(t, err, ErrCookieTooLarge)
+		assert.Equal(t, ErrorTypeCookieTooLarge, ClassifyError(err))
+	})
 
-	claims, ok := token.Claims.(jwt.MapClaims)
-	assert.True(ok)
-	assert.Equal("rsa-test", claims["user_id"])
+	t.Run("oversized outgoing cookie rejected without writing header", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		_, err := cm.SetCookie(w, gojwt.IssueRequest{
+			Subject: "user-1",
+			Custom:  map[string]any{"blob": strings.Repeat("x", MaxCookieBytes)},
+		})
+		assert.ErrorIs(t, err, ErrCookieTooLarge)
+		assert.Empty(t, w.Result().Cookies())
+	})
+
+	t.Run("nil request and nil writer", func(t *testing.T) {
+		_, err := cm.ValidateRequest(nil)
+		assert.ErrorIs(t, err, ErrInvalidConfig)
+
+		_, err = cm.SetCookie(nil, gojwt.IssueRequest{Subject: "user-1"})
+		assert.ErrorIs(t, err, ErrInvalidConfig)
+
+		err = cm.ClearCookie(nil)
+		assert.ErrorIs(t, err, ErrInvalidConfig)
+	})
+
+	t.Run("SetCookie and ClearCookie ensure Cache-Control no-store", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		_, err := cm.SetCookie(w, gojwt.IssueRequest{Subject: "user-1"})
+		require.NoError(t, err)
+		assert.Equal(t, "no-store", w.Header().Get("Cache-Control"))
+
+		w2 := httptest.NewRecorder()
+		w2.Header().Set("Cache-Control", "private")
+		require.NoError(t, cm.ClearCookie(w2))
+		assert.Equal(t, "private, no-store", w2.Header().Get("Cache-Control"))
+
+		w3 := httptest.NewRecorder()
+		w3.Header().Set("Cache-Control", "private, NO-STORE")
+		require.NoError(t, cm.ClearCookie(w3))
+		assert.Equal(t, "private, NO-STORE", w3.Header().Get("Cache-Control"))
+	})
+
+	t.Run("nil CookieManager receiver", func(t *testing.T) {
+		var nilCM *CookieManager
+		assert.Equal(t, "", nilCM.CookieName())
+
+		_, err := nilCM.SetCookie(httptest.NewRecorder(), gojwt.IssueRequest{Subject: "u"})
+		assert.ErrorIs(t, err, ErrIssuerNotConfigured)
+
+		_, err = nilCM.ValidateRequest(httptest.NewRequest(http.MethodGet, "/", nil))
+		assert.ErrorIs(t, err, ErrValidatorNotConfigured)
+
+		err = nilCM.ClearCookie(httptest.NewRecorder())
+		assert.ErrorIs(t, err, ErrInvalidConfig)
+	})
 }
 
-func TestSetJWTCookie_ECDSAAlgorithm(t *testing.T) {
-	assert := assert.New(t)
-
-	privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	assert.NoError(err)
-
+func TestClearCookie(t *testing.T) {
+	issuer, _ := newEd25519IssuerAndValidator(t, testNow)
 	cm, err := NewCookieManager(
-		WithSigningKeyECDSA(privateKey),
-		WithSigningMethodES256(),
-		WithValidationKeysECDSA([]*ecdsa.PublicKey{&privateKey.PublicKey}),
-		WithIssuer("iss"), WithAudience("aud"),
+		WithIssuer(issuer),
+		WithCookieName("__Host-Http-session"),
+		WithPartitioned(true),
 	)
-	assert.NoError(err)
+	require.NoError(t, err)
 
 	w := httptest.NewRecorder()
-	r := httptest.NewRequest(http.MethodGet, "/", nil)
-
-	customClaims := map[string]string{"user_id": "ecdsa-test", "alg": "ES256"}
-	err = cm.SetJWTCookie(w, r, customClaims)
-	assert.NoError(err)
+	require.NoError(t, cm.ClearCookie(w))
 
 	cookies := w.Result().Cookies()
-	assert.Len(cookies, 1)
-
-	token, err := jwt.Parse(cookies[0].Value, func(token *jwt.Token) (any, error) { return &privateKey.PublicKey, nil })
-	assert.NoError(err)
-	assert.True(token.Valid)
-	assert.Equal("ES256", token.Header["alg"])
-
-	claims, ok := token.Claims.(jwt.MapClaims)
-	assert.True(ok)
-	assert.Equal("ecdsa-test", claims["user_id"])
+	require.Len(t, cookies, 1)
+	c := cookies[0]
+	assert.Equal(t, "__Host-Http-session", c.Name)
+	assert.Equal(t, "", c.Value)
+	assert.Equal(t, -1, c.MaxAge)
+	assert.True(t, c.Expires.Equal(time.Unix(0, 0).UTC()))
+	assert.True(t, c.Secure)
+	assert.True(t, c.HttpOnly)
+	assert.True(t, c.Partitioned)
+	assert.Equal(t, "/", c.Path)
+	assert.Equal(t, "", c.Domain)
 }
 
-func TestGetClaimsOfValid_RSA(t *testing.T) {
-	assert := assert.New(t)
+func TestKeyRotation(t *testing.T) {
+	pubOld, privOld, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	pubNew, privNew, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
 
-	privateKey, err := rsa.GenerateKey(rand.Reader, 1024)
-	assert.NoError(err)
+	oldIssuer, err := gojwt.NewIssuer(gojwt.IssuerConfig{
+		Issuer:   testIssuer,
+		Audience: testAudience,
+		KeyID:    "key-old",
+		Signer:   privOld,
+	}, gojwt.WithIssuerClock(testNow))
+	require.NoError(t, err)
 
-	cm, err := NewCookieManager(
-		WithSigningKeyRSA(privateKey),
-		WithSigningMethodRS256(),
-		WithValidationKeysRSA([]*rsa.PublicKey{&privateKey.PublicKey}),
-		WithIssuer("iss"), WithAudience("aud"),
-	)
-	assert.NoError(err)
+	newIssuer, err := gojwt.NewIssuer(gojwt.IssuerConfig{
+		Issuer:   testIssuer,
+		Audience: testAudience,
+		KeyID:    "key-new",
+		Signer:   privNew,
+	}, gojwt.WithIssuerClock(testNow))
+	require.NoError(t, err)
 
-	w := httptest.NewRecorder()
-	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	kp, err := gojwt.NewStaticKeyProvider(map[string]crypto.PublicKey{
+		"key-old": pubOld,
+		"key-new": pubNew,
+	})
+	require.NoError(t, err)
 
-	customClaims := map[string]string{"user_id": "rsa-validation-test"}
-	err = cm.SetJWTCookie(w, r, customClaims)
-	assert.NoError(err)
+	validator, err := gojwt.NewValidator(gojwt.ValidatorConfig{
+		Issuer:      testIssuer,
+		Audience:    testAudience,
+		KeyProvider: kp,
+	}, gojwt.WithValidatorClock(testNow))
+	require.NoError(t, err)
 
-	cookies := w.Result().Cookies()
-	assert.Len(cookies, 1)
+	oldCM, err := NewCookieManager(WithIssuer(oldIssuer))
+	require.NoError(t, err)
+	newCM, err := NewCookieManager(WithIssuer(newIssuer), WithValidator(validator))
+	require.NoError(t, err)
 
-	r2 := httptest.NewRequest(http.MethodGet, "/", nil)
-	r2.AddCookie(cookies[0])
+	// Issue with old key, verify with rotated validator.
+	wOld := httptest.NewRecorder()
+	_, err = oldCM.SetCookie(wOld, gojwt.IssueRequest{Subject: "user-old"})
+	require.NoError(t, err)
 
-	claims, err := cm.GetClaimsOfValid(r2)
-	assert.NoError(err)
-	assert.NotNil(claims)
-	assert.Equal("rsa-validation-test", claims["user_id"])
+	reqOld := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqOld.AddCookie(wOld.Result().Cookies()[0])
+	claimsOld, err := newCM.ValidateRequest(reqOld)
+	require.NoError(t, err)
+	assert.Equal(t, "user-old", claimsOld.Subject)
+
+	// Issue with new key, verify with rotated validator.
+	wNew := httptest.NewRecorder()
+	_, err = newCM.SetCookie(wNew, gojwt.IssueRequest{Subject: "user-new"})
+	require.NoError(t, err)
+
+	reqNew := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqNew.AddCookie(wNew.Result().Cookies()[0])
+	claimsNew, err := newCM.ValidateRequest(reqNew)
+	require.NoError(t, err)
+	assert.Equal(t, "user-new", claimsNew.Subject)
 }
 
-func TestGetClaimsOfValid_ECDSA(t *testing.T) {
-	assert := assert.New(t)
+func TestMiddleware(t *testing.T) {
+	issuer, validator := newEd25519IssuerAndValidator(t, testNow)
+	issuerOnlyCM, err := NewCookieManager(WithIssuer(issuer))
+	require.NoError(t, err)
 
-	privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	assert.NoError(err)
+	_, err = NewMiddleware(MiddlewareConfig{})
+	assert.ErrorIs(t, err, ErrInvalidConfig)
 
-	cm, err := NewCookieManager(
-		WithSigningKeyECDSA(privateKey),
-		WithSigningMethodES256(),
-		WithValidationKeysECDSA([]*ecdsa.PublicKey{&privateKey.PublicKey}),
-		WithIssuer("iss"), WithAudience("aud"),
+	_, err = NewMiddleware(MiddlewareConfig{Manager: issuerOnlyCM})
+	assert.ErrorIs(t, err, ErrValidatorNotConfigured)
+
+	cm, err := NewCookieManager(WithIssuer(issuer), WithValidator(validator))
+	require.NoError(t, err)
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+
+	mw, err := NewMiddleware(MiddlewareConfig{
+		Manager: cm,
+		Logger:  logger,
+		Skip: func(r *http.Request) bool {
+			return r.Method == http.MethodGet && r.URL.Path == "/healthz"
+		},
+	})
+	require.NoError(t, err)
+
+	var gotClaims *gojwt.Claims
+	protected := mw.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, _ := gojwt.ClaimsFromContext(r.Context())
+		gotClaims = c
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	// Skipped route bypasses auth.
+	recSkip := httptest.NewRecorder()
+	protected.ServeHTTP(recSkip, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	assert.Equal(t, http.StatusOK, recSkip.Code)
+	assert.Nil(t, gotClaims)
+
+	// Missing cookie -> 401 empty body, safe log without query secrets, capped path, BiDi/control chars stripped.
+	longPath := "/" + strings.Repeat("a", 500) + "\u202e\u2028"
+	recMissing := httptest.NewRecorder()
+	protected.ServeHTTP(recMissing, httptest.NewRequest(http.MethodGet, longPath+"?secret=neverlog", nil))
+	assert.Equal(t, http.StatusUnauthorized, recMissing.Code)
+	assert.Empty(t, recMissing.Body.Bytes())
+	assert.Contains(t, logBuf.String(), `"error_type":"missing_cookie"`)
+	assert.NotContains(t, logBuf.String(), "neverlog")
+	assert.NotContains(t, logBuf.String(), "\u202e")
+	assert.NotContains(t, logBuf.String(), "\u2028")
+	assert.NotContains(t, logBuf.String(), strings.Repeat("a", 300))
+
+	// Tampered cookie -> 401, raw token never logged.
+	logBuf.Reset()
+	wIss := httptest.NewRecorder()
+	issued, err := cm.SetCookie(wIss, gojwt.IssueRequest{Subject: "user-99"})
+	require.NoError(t, err)
+
+	badTok := issued.Token[:len(issued.Token)-4] + "AAAA"
+	reqBad := httptest.NewRequest(http.MethodGet, "/api", nil)
+	reqBad.AddCookie(&http.Cookie{Name: DefaultCookieName, Value: badTok})
+	recBad := httptest.NewRecorder()
+	protected.ServeHTTP(recBad, reqBad)
+	assert.Equal(t, http.StatusUnauthorized, recBad.Code)
+	assert.NotContains(t, logBuf.String(), badTok)
+	assert.Contains(t, logBuf.String(), `"error_type":"invalid_signature"`)
+
+	// Valid cookie -> 200 with claims in context.
+	reqOK := httptest.NewRequest(http.MethodGet, "/api", nil)
+	reqOK.AddCookie(wIss.Result().Cookies()[0])
+	recOK := httptest.NewRecorder()
+	protected.ServeHTTP(recOK, reqOK)
+	assert.Equal(t, http.StatusOK, recOK.Code)
+	require.NotNil(t, gotClaims)
+	assert.Equal(t, "user-99", gotClaims.Subject)
+
+	// Custom ErrorHandler.
+	var customType ErrorType
+	mwCustom, err := NewMiddleware(MiddlewareConfig{
+		Manager: cm,
+		Logger:  logger,
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, errType ErrorType, err error) {
+			customType = errType
+			http.Error(w, string(errType), http.StatusForbidden)
+		},
+	})
+	require.NoError(t, err)
+	recCustom := httptest.NewRecorder()
+	mwCustom.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})).ServeHTTP(
+		recCustom,
+		httptest.NewRequest(http.MethodGet, "/api", nil),
 	)
-	assert.NoError(err)
-
-	w := httptest.NewRecorder()
-	r := httptest.NewRequest(http.MethodGet, "/", nil)
-
-	customClaims := map[string]string{"user_id": "ecdsa-validation-test"}
-	err = cm.SetJWTCookie(w, r, customClaims)
-	assert.NoError(err)
-
-	cookies := w.Result().Cookies()
-	assert.Len(cookies, 1)
-
-	r2 := httptest.NewRequest(http.MethodGet, "/", nil)
-	r2.AddCookie(cookies[0])
-
-	claims, err := cm.GetClaimsOfValid(r2)
-	assert.NoError(err)
-	assert.NotNil(claims)
-	assert.Equal("ecdsa-validation-test", claims["user_id"])
+	assert.Equal(t, http.StatusForbidden, recCustom.Code)
+	assert.Equal(t, ErrorTypeMissingCookie, customType)
 }
 
-func TestGetClaimsOfValid_RSAKeyRotation(t *testing.T) {
-	assert := assert.New(t)
-
-	oldPrivateKey, err := rsa.GenerateKey(rand.Reader, 1024)
-	assert.NoError(err)
-	newPrivateKey, err := rsa.GenerateKey(rand.Reader, 1024)
-	assert.NoError(err)
-
-	cm, err := NewCookieManager(
-		WithSigningKeyRSA(oldPrivateKey),
-		WithSigningMethodRS256(),
-		WithValidationKeysRSA([]*rsa.PublicKey{&oldPrivateKey.PublicKey}),
-		WithIssuer("iss"), WithAudience("aud"),
-	)
-	assert.NoError(err)
-
-	w := httptest.NewRecorder()
-	r := httptest.NewRequest(http.MethodGet, "/", nil)
-
-	err = cm.SetJWTCookie(w, r, map[string]string{"user_id": "rotation-test"})
-	assert.NoError(err)
-
-	cookies := w.Result().Cookies()
-	assert.Len(cookies, 1)
-
-	cm2, err := NewCookieManager(
-		WithSigningKeyRSA(newPrivateKey),
-		WithSigningMethodRS256(),
-		WithValidationKeysRSA([]*rsa.PublicKey{&newPrivateKey.PublicKey, &oldPrivateKey.PublicKey}),
-		WithIssuer("iss"), WithAudience("aud"),
-	)
-	assert.NoError(err)
-
-	r2 := httptest.NewRequest(http.MethodGet, "/", nil)
-	r2.AddCookie(cookies[0])
-
-	claims, err := cm2.GetClaimsOfValid(r2)
-	assert.NoError(err)
-	assert.NotNil(claims)
-	assert.Equal("rotation-test", claims["user_id"])
+func TestClassifyError(t *testing.T) {
+	assert.Equal(t, ErrorType(""), ClassifyError(nil))
+	assert.Equal(t, ErrorTypeMissingCookie, ClassifyError(ErrMissingCookie))
+	assert.Equal(t, ErrorTypeDuplicateCookie, ClassifyError(ErrDuplicateCookie))
+	assert.Equal(t, ErrorTypeCookieTooLarge, ClassifyError(ErrCookieTooLarge))
+	assert.Equal(t, ErrorTypeInternal, ClassifyError(ErrValidatorNotConfigured))
+	assert.Equal(t, ErrorType(gojwt.ErrorTypeTokenExpired), ClassifyError(gojwt.ErrTokenExpired))
+	assert.Equal(t, ErrorTypeInternal, ClassifyError(errors.New("unexpected")))
+	assert.Equal(t, ErrorTypeInternal, ClassifyError(context.Canceled))
 }
