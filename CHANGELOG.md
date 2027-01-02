@@ -1,5 +1,28 @@
 # Changelog
 
+## [2.0.0](https://github.com/stfsy/go-jwt-cookie/compare/v1.5.0...v2.0.0) (2027-01-02)
+
+
+### ⚠ BREAKING CHANGES
+
+* Redesigns module as github.com/stfsy/go-jwt-cookie/v2 delegating all JWT cryptography, JWKS rotation, and claims validation to github.com/stfsy/go-jwt v1.0.1 (asymmetric only, Go 1.27+).
+
+### Features
+
+* redesign go-jwt-cookie as v2 on top of go-jwt ([8012d5d](https://github.com/stfsy/go-jwt-cookie/commit/8012d5d919c48f8c36b63e46bd012cae90c6df34))
+
+
+### Bug Fixes
+
+* restore workflow body and trigger on main, release branches, and PRs to main [skip ci] ([ccfae09](https://github.com/stfsy/go-jwt-cookie/commit/ccfae09fce92a48d2e9b18ca018cf3ac3a867e88))
+* restore workflow body and trigger on main, release branches, and PRs to main [skip ci] ([b8e0b81](https://github.com/stfsy/go-jwt-cookie/commit/b8e0b814a441386d795fdf8a9ed9b2b6647f5b0c))
+* **test:** skip invalid UTF-8 inputs in FuzzRoundTrip ([0590c52](https://github.com/stfsy/go-jwt-cookie/commit/0590c522a638ce604bc1639915f98cd72be9f2e9))
+
+
+### Miscellaneous Chores
+
+* **ci:** fix stale workflow cron, messages, and permissions [skip ci] ([27a6d7a](https://github.com/stfsy/go-jwt-cookie/commit/27a6d7a91fca1327b2379e6fe9d655e49033e5bd))
+
 ## [1.5.0](https://github.com/stfsy/go-jwt-cookie/compare/v1.4.0...v1.5.0) (2026-12-09)
 
 
