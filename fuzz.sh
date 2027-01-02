@@ -2,16 +2,18 @@
 
 set -euo pipefail
 
-# Run fuzz tests for SetJWTCookie
-go test -fuzz=FuzzSetJWTCookie -fuzztime=120s
-
-# Run fuzz tests for GetClaimsOfValid
-go test -fuzz=FuzzGetClaimsOfValid -fuzztime=120s
-
-# Run fuzz tests for round trip
-go test -fuzz=FuzzRoundTrip -fuzztime=120s
+# Run fuzz tests
+go test -fuzz=FuzzSetCookie -fuzztime=30s
+go test -fuzz=FuzzValidateRequest -fuzztime=30s
+go test -fuzz=FuzzRoundTrip -fuzztime=30s
+go test -fuzz=FuzzRawCookieHeader -fuzztime=30s
+go test -fuzz=FuzzNewCookieManager -fuzztime=30s
+go test -fuzz=FuzzSanitizeLogValue -fuzztime=30s
 
 # Run with race detector for shorter time
-go test -fuzz=FuzzSetJWTCookie -race -fuzztime=20s
-go test -fuzz=FuzzGetClaimsOfValid -race -fuzztime=20s
-go test -fuzz=FuzzRoundTrip -race -fuzztime=20s
+go test -fuzz=FuzzSetCookie -race -fuzztime=15s
+go test -fuzz=FuzzValidateRequest -race -fuzztime=15s
+go test -fuzz=FuzzRoundTrip -race -fuzztime=15s
+go test -fuzz=FuzzRawCookieHeader -race -fuzztime=15s
+go test -fuzz=FuzzNewCookieManager -race -fuzztime=15s
+go test -fuzz=FuzzSanitizeLogValue -race -fuzztime=15s

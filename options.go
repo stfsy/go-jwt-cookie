@@ -1,212 +1,98 @@
 package jwtcookie
 
 import (
-	"crypto/ecdsa"
-	"crypto/rsa"
 	"net/http"
-	"time"
 
-	"github.com/golang-jwt/jwt/v5"
+	gojwt "github.com/stfsy/go-jwt"
 )
 
-// Option is a function that configures a CookieManager
+// Option configures a CookieManager.
 type Option func(*CookieManager)
 
-// WithSecure sets the Secure flag on the cookie
+// WithIssuer attaches a go-jwt Issuer used by SetCookie to sign tokens.
+// At least one of WithIssuer or WithValidator must be provided.
+func WithIssuer(issuer *gojwt.Issuer) Option {
+	return func(cm *CookieManager) {
+		cm.issuer = issuer
+	}
+}
+
+// WithValidator attaches a go-jwt Validator used by ValidateRequest to verify tokens.
+// At least one of WithIssuer or WithValidator must be provided.
+func WithValidator(validator *gojwt.Validator) Option {
+	return func(cm *CookieManager) {
+		cm.validator = validator
+	}
+}
+
+// WithSecure sets the Secure attribute on cookies (defaults to true).
 func WithSecure(secure bool) Option {
 	return func(cm *CookieManager) {
 		cm.secure = secure
 	}
 }
 
-// WithHTTPOnly sets the HttpOnly flag on the cookie
+// WithHTTPOnly sets the HttpOnly attribute on cookies (defaults to true).
 func WithHTTPOnly(httpOnly bool) Option {
 	return func(cm *CookieManager) {
 		cm.httpOnly = httpOnly
 	}
 }
 
-// WithMaxAge sets the MaxAge of the cookie in seconds
+// WithMaxAge sets the Max-Age attribute of cookies in seconds (defaults to DefaultMaxAge, 900s).
+// Set to 0 to issue browser session cookies (omitting Max-Age). Negative values are rejected;
+// use ClearCookie to expire an existing cookie.
 func WithMaxAge(maxAge int) Option {
 	return func(cm *CookieManager) {
 		cm.maxAge = maxAge
+		cm.maxAgeFromToken = false
 	}
 }
 
-// WithSameSite sets the SameSite attribute of the cookie
+// WithMaxAgeFromToken derives each issued cookie's Max-Age directly from the signed JWT's
+// lifetime (ExpiresAt - IssuedAt) so browser cookie expiration stays aligned with token TTL.
+func WithMaxAgeFromToken() Option {
+	return func(cm *CookieManager) {
+		cm.maxAgeFromToken = true
+	}
+}
+
+// WithSameSite sets the SameSite attribute on cookies (defaults to http.SameSiteStrictMode).
+// Using http.SameSiteNoneMode requires Secure=true.
 func WithSameSite(sameSite http.SameSite) Option {
 	return func(cm *CookieManager) {
 		cm.sameSite = sameSite
 	}
 }
 
-// WithDomain sets the Domain attribute of the cookie
+// WithDomain sets the Domain attribute on cookies (defaults to empty, i.e. host-only).
+// Prohibited when using __Host- or __Host-Http- cookie name prefixes.
 func WithDomain(domain string) Option {
 	return func(cm *CookieManager) {
 		cm.domain = domain
 	}
 }
 
-// WithPath sets the Path attribute of the cookie
+// WithPath sets the Path attribute on cookies (defaults to "/").
+// Must be "/" when using __Host- or __Host-Http- cookie name prefixes.
 func WithPath(path string) Option {
 	return func(cm *CookieManager) {
 		cm.path = path
 	}
 }
 
-// WithCookieName sets the name of the cookie
+// WithCookieName sets the cookie name (defaults to DefaultCookieName).
+// Cookie prefixes (__Host-, __Secure-, __Host-Http-, __Http-) are strictly validated.
 func WithCookieName(name string) Option {
 	return func(cm *CookieManager) {
 		cm.cookieName = name
 	}
 }
 
-// WithIssuer sets the issuer (iss) claim that must be present in tokens
-func WithIssuer(issuer string) Option {
+// WithPartitioned sets the Partitioned (CHIPS) attribute on cookies (defaults to false).
+// Requires Secure=true.
+func WithPartitioned(partitioned bool) Option {
 	return func(cm *CookieManager) {
-		cm.issuer = issuer
-	}
-}
-
-// WithAudience sets the audience (aud) claim that must be present in tokens
-func WithAudience(audience string) Option {
-	return func(cm *CookieManager) {
-		cm.audience = audience
-	}
-}
-
-// Typed signing key helpers for type-safety
-// WithSigningKeyHMAC sets an HMAC signing key (HS256/HS384/HS512) and an optional kidSalt for KID derivation.
-// Note: Minimum HMAC key lengths are enforced by NewCookieManager based on the selected method:
-// - HS256: at least 32 bytes
-// - HS384: at least 48 bytes
-// - HS512: at least 64 bytes
-// The signing key must satisfy the minimum for the configured signing method.
-// KID derivation behavior:
-//   - If kidSalt is provided and non-empty, KID = base64url(HMAC-SHA256(kidSalt, key)[:16])
-//   - If kidSalt is nil or empty, KID = base64url(HMAC-SHA256(empty_key, key)[:16]) i.e., HMAC with an empty key
-//     (note: this is NOT plain SHA-256(key)).
-//
-// The salt value is copied into the CookieManager as provided (nil remains nil; empty remains empty).
-func WithSigningKeyHMAC(key []byte, kidSalt []byte) Option {
-	return func(cm *CookieManager) {
-		cm.signingKey = append([]byte(nil), key...)
-		cm.kidSalt = append([]byte(nil), kidSalt...)
-	}
-}
-
-// WithSigningKeyRSA sets an RSA signing key (private key for RS*/PS*)
-func WithSigningKeyRSA(key *rsa.PrivateKey) Option {
-	return func(cm *CookieManager) {
-		cm.signingKey = key
-	}
-}
-
-// WithSigningKeyECDSA sets an ECDSA signing key (private key for ES*)
-func WithSigningKeyECDSA(key *ecdsa.PrivateKey) Option {
-	return func(cm *CookieManager) {
-		cm.signingKey = key
-	}
-}
-
-// Validation keys (supports key rotation): at least one validation key MUST be provided
-// via the typed helpers below; omitting validation keys is an error enforced by NewCookieManager.
-// Typed validation key helpers for type-safety
-// WithValidationKeysHMAC accepts a slice of HMAC keys.
-// Note: Minimum HMAC key lengths are enforced by NewCookieManager based on the selected method:
-// - HS256: at least 32 bytes
-// - HS384: at least 48 bytes
-// - HS512: at least 64 bytes
-// All validation keys must satisfy the minimum for the configured signing method.
-func WithValidationKeysHMAC(keys [][]byte) Option {
-	return func(cm *CookieManager) {
-		copied := make([][]byte, len(keys))
-		for i := range keys {
-			copied[i] = append([]byte(nil), keys[i]...)
-		}
-		cm.validationKeysHMAC = copied
-	}
-}
-
-// WithValidationKeysRSA accepts a slice of RSA public keys
-func WithValidationKeysRSA(keys []*rsa.PublicKey) Option {
-	return func(cm *CookieManager) {
-		cm.validationKeysRSA = keys
-	}
-}
-
-// WithValidationKeysECDSA accepts a slice of ECDSA public keys
-func WithValidationKeysECDSA(keys []*ecdsa.PublicKey) Option {
-	return func(cm *CookieManager) {
-		cm.validationKeysECDSA = keys
-	}
-}
-
-// WithSigningMethod sets the JWT signing algorithm (default: HS256)
-// Supported methods:
-// - HMAC: HS256, HS384, HS512
-// - RSA: RS256, RS384, RS512, PS256, PS384, PS512
-// - ECDSA: ES256, ES384, ES512
-func WithSigningMethod(method jwt.SigningMethod) Option {
-	return func(cm *CookieManager) {
-		cm.signingMethod = method
-	}
-}
-
-// Typesafe helpers for signing methods
-func WithSigningMethodHS256() Option {
-	return func(cm *CookieManager) { cm.signingMethod = jwt.SigningMethodHS256 }
-}
-func WithSigningMethodHS384() Option {
-	return func(cm *CookieManager) { cm.signingMethod = jwt.SigningMethodHS384 }
-}
-func WithSigningMethodHS512() Option {
-	return func(cm *CookieManager) { cm.signingMethod = jwt.SigningMethodHS512 }
-}
-
-func WithSigningMethodRS256() Option {
-	return func(cm *CookieManager) { cm.signingMethod = jwt.SigningMethodRS256 }
-}
-func WithSigningMethodRS384() Option {
-	return func(cm *CookieManager) { cm.signingMethod = jwt.SigningMethodRS384 }
-}
-func WithSigningMethodRS512() Option {
-	return func(cm *CookieManager) { cm.signingMethod = jwt.SigningMethodRS512 }
-}
-
-func WithSigningMethodPS256() Option {
-	return func(cm *CookieManager) { cm.signingMethod = jwt.SigningMethodPS256 }
-}
-func WithSigningMethodPS384() Option {
-	return func(cm *CookieManager) { cm.signingMethod = jwt.SigningMethodPS384 }
-}
-func WithSigningMethodPS512() Option {
-	return func(cm *CookieManager) { cm.signingMethod = jwt.SigningMethodPS512 }
-}
-
-func WithSigningMethodES256() Option {
-	return func(cm *CookieManager) { cm.signingMethod = jwt.SigningMethodES256 }
-}
-func WithSigningMethodES384() Option {
-	return func(cm *CookieManager) { cm.signingMethod = jwt.SigningMethodES384 }
-}
-func WithSigningMethodES512() Option {
-	return func(cm *CookieManager) { cm.signingMethod = jwt.SigningMethodES512 }
-}
-
-// WithTimeFunc sets a custom time source for JWT validation. Useful for tests or
-// environments with controlled time sources. If not set, time.Now is used by the
-// jwt library internally. Combine with a small leeway to account for skew.
-func WithTimeFunc(fn func() time.Time) Option {
-	return func(cm *CookieManager) {
-		cm.timeFunc = fn
-	}
-}
-
-// WithLeeway configures a positive leeway duration for validating exp/nbf/iat claims,
-// useful to absorb minor clock skews between services. If d <= 0, no leeway is applied.
-func WithLeeway(d time.Duration) Option {
-	return func(cm *CookieManager) {
-		cm.leeway = d
+		cm.partitioned = partitioned
 	}
 }

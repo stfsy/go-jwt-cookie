@@ -1,233 +1,161 @@
 package jwtcookie
 
 import (
-	"net/http"
 	"net/http/httptest"
 	"testing"
 
-	"github.com/golang-jwt/jwt/v5"
+	gojwt "github.com/stfsy/go-jwt"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestCookiePrefix_Host(t *testing.T) {
-	assert := assert.New(t)
+	issuer, _ := newEd25519IssuerAndValidator(t, testNow)
 
-	key := []byte("0123456789abcdef0123456789abcdef") // 32 bytes
-
-	// Valid __Host- configuration
 	cm, err := NewCookieManager(
+		WithIssuer(issuer),
 		WithCookieName("__Host-jwt"),
-		WithHTTPOnly(false), // should remain as-is (spec doesn't require HttpOnly)
-		WithSigningKeyHMAC(key, []byte("0123456789abcdef")),
-		WithSigningMethod(jwt.SigningMethodHS256),
-		WithValidationKeysHMAC([][]byte{key}),
-		WithIssuer("iss"), WithAudience("aud"),
+		WithHTTPOnly(false), // allowed by __Host- spec
 	)
-	assert.NoError(err)
+	require.NoError(t, err)
 
-	// Prefix enforcement applied at construction
-	assert.True(cm.secure)
-	assert.Equal("/", cm.path)
-	assert.Equal("", cm.domain)
-
-	// Verify cookie emitted reflects enforced attributes
 	w := httptest.NewRecorder()
-	r := httptest.NewRequest(http.MethodGet, "/", nil)
-	err = cm.SetJWTCookie(w, r, map[string]string{"k": "v"})
-	assert.NoError(err)
+	_, err = cm.SetCookie(w, gojwt.IssueRequest{Subject: "user-1"})
+	require.NoError(t, err)
 
 	cookies := w.Result().Cookies()
-	assert.Len(cookies, 1)
+	require.Len(t, cookies, 1)
 	c := cookies[0]
-	assert.Equal("__Host-jwt", c.Name)
-	assert.True(c.Secure)
-	assert.Equal("/", c.Path)
-	assert.Equal("", c.Domain)
+	assert.Equal(t, "__Host-jwt", c.Name)
+	assert.True(t, c.Secure)
+	assert.False(t, c.HttpOnly)
+	assert.Equal(t, "/", c.Path)
+	assert.Equal(t, "", c.Domain)
 }
 
 func TestCookiePrefix_Host_FailFastConflicts(t *testing.T) {
-	assert := assert.New(t)
+	issuer, _ := newEd25519IssuerAndValidator(t, testNow)
 
-	key := []byte("0123456789abcdef0123456789abcdef") // 32 bytes
+	_, err := NewCookieManager(WithIssuer(issuer), WithCookieName("__Host-jwt"), WithDomain("example.com"))
+	assert.ErrorIs(t, err, ErrInvalidConfig)
+	assert.Contains(t, err.Error(), "Domain")
 
-	// Conflicting WithDomain
-	_, err := NewCookieManager(
-		WithCookieName("__Host-jwt"),
-		WithDomain("example.com"),
-		WithSigningKeyHMAC(key, []byte("0123456789abcdef")),
-		WithSigningMethod(jwt.SigningMethodHS256),
-		WithValidationKeysHMAC([][]byte{key}),
-		WithIssuer("iss"), WithAudience("aud"),
-	)
-	assert.Error(err)
-	assert.Contains(err.Error(), "Domain")
+	_, err = NewCookieManager(WithIssuer(issuer), WithCookieName("__Host-jwt"), WithSecure(false))
+	assert.ErrorIs(t, err, ErrInvalidConfig)
+	assert.Contains(t, err.Error(), "Secure")
 
-	// Conflicting WithSecure(false)
-	_, err = NewCookieManager(
-		WithCookieName("__Host-jwt"),
-		WithSecure(false),
-		WithSigningKeyHMAC(key, []byte("0123456789abcdef")),
-		WithSigningMethod(jwt.SigningMethodHS256),
-		WithValidationKeysHMAC([][]byte{key}),
-		WithIssuer("iss"), WithAudience("aud"),
-	)
-	assert.Error(err)
-	assert.Contains(err.Error(), "Secure")
-
-	// Conflicting WithPath("/subpath")
-	_, err = NewCookieManager(
-		WithCookieName("__Host-jwt"),
-		WithPath("/subpath"),
-		WithSigningKeyHMAC(key, []byte("0123456789abcdef")),
-		WithSigningMethod(jwt.SigningMethodHS256),
-		WithValidationKeysHMAC([][]byte{key}),
-		WithIssuer("iss"), WithAudience("aud"),
-	)
-	assert.Error(err)
-	assert.Contains(err.Error(), "Path")
-}
-
-func TestCookiePrefix_Secure(t *testing.T) {
-	assert := assert.New(t)
-
-	key := []byte("0123456789abcdef0123456789abcdef") // 32 bytes
-	cm, err := NewCookieManager(
-		WithCookieName("__Secure-jwt"),
-		WithDomain("example.com"), // allowed for __Secure-
-		WithPath("/api"),          // allowed for __Secure-
-		WithSecure(false),         // should be forced to true
-		WithSigningKeyHMAC(key, []byte("0123456789abcdef")),
-		WithSigningMethod(jwt.SigningMethodHS256),
-		WithValidationKeysHMAC([][]byte{key}),
-		WithIssuer("iss"), WithAudience("aud"),
-	)
-	assert.NoError(err)
-
-	// Prefix enforcement applied at construction
-	assert.True(cm.secure)
-	assert.Equal("/api", cm.path)
-	assert.Equal("example.com", cm.domain)
-
-	// Verify cookie emitted reflects enforced attributes
-	w := httptest.NewRecorder()
-	r := httptest.NewRequest(http.MethodGet, "/", nil)
-	err = cm.SetJWTCookie(w, r, map[string]string{"k": "v"})
-	assert.NoError(err)
-
-	cookies := w.Result().Cookies()
-	assert.Len(cookies, 1)
-	c := cookies[0]
-	assert.Equal("__Secure-jwt", c.Name)
-	assert.True(c.Secure)
-	assert.Equal("/api", c.Path)
-	assert.Equal("example.com", c.Domain)
+	_, err = NewCookieManager(WithIssuer(issuer), WithCookieName("__Host-jwt"), WithPath("/subpath"))
+	assert.ErrorIs(t, err, ErrInvalidConfig)
+	assert.Contains(t, err.Error(), "Path")
 }
 
 func TestCookiePrefix_HostHttp(t *testing.T) {
-	assert := assert.New(t)
+	issuer, _ := newEd25519IssuerAndValidator(t, testNow)
 
-	key := []byte("0123456789abcdef0123456789abcdef") // 32 bytes
 	cm, err := NewCookieManager(
+		WithIssuer(issuer),
 		WithCookieName("__Host-Http-session"),
-		WithHTTPOnly(false), // should be forced to true
-		WithSigningKeyHMAC(key, []byte("0123456789abcdef")),
-		WithSigningMethod(jwt.SigningMethodHS256),
-		WithValidationKeysHMAC([][]byte{key}),
-		WithIssuer("iss"), WithAudience("aud"),
 	)
-	assert.NoError(err)
-
-	assert.True(cm.httpOnly)
-	assert.True(cm.secure)
-	assert.Equal("/", cm.path)
-	assert.Equal("", cm.domain)
+	require.NoError(t, err)
 
 	w := httptest.NewRecorder()
-	r := httptest.NewRequest(http.MethodGet, "/", nil)
-	err = cm.SetJWTCookie(w, r, map[string]string{"k": "v"})
-	assert.NoError(err)
+	_, err = cm.SetCookie(w, gojwt.IssueRequest{Subject: "user-1"})
+	require.NoError(t, err)
 
 	c := w.Result().Cookies()[0]
-	assert.Equal("__Host-Http-session", c.Name)
-	assert.True(c.HttpOnly)
-	assert.True(c.Secure)
-	assert.Equal("/", c.Path)
-	assert.Equal("", c.Domain)
+	assert.Equal(t, "__Host-Http-session", c.Name)
+	assert.True(t, c.HttpOnly)
+	assert.True(t, c.Secure)
+	assert.Equal(t, "/", c.Path)
+	assert.Equal(t, "", c.Domain)
+
+	// Fail fast on conflicts
+	_, err = NewCookieManager(WithIssuer(issuer), WithCookieName("__Host-Http-session"), WithHTTPOnly(false))
+	assert.ErrorIs(t, err, ErrInvalidConfig)
+	assert.Contains(t, err.Error(), "HttpOnly")
+
+	_, err = NewCookieManager(WithIssuer(issuer), WithCookieName("__Host-Http-session"), WithDomain("example.com"))
+	assert.ErrorIs(t, err, ErrInvalidConfig)
+
+	_, err = NewCookieManager(WithIssuer(issuer), WithCookieName("__Host-Http-session"), WithSecure(false))
+	assert.ErrorIs(t, err, ErrInvalidConfig)
+
+	_, err = NewCookieManager(WithIssuer(issuer), WithCookieName("__Host-Http-session"), WithPath("/sub"))
+	assert.ErrorIs(t, err, ErrInvalidConfig)
 }
 
-func TestCookiePrefix_HostHttp_FailFastConflicts(t *testing.T) {
-	assert := assert.New(t)
+func TestCookiePrefix_Secure(t *testing.T) {
+	issuer, _ := newEd25519IssuerAndValidator(t, testNow)
 
-	key := []byte("0123456789abcdef0123456789abcdef") // 32 bytes
-
-	// Conflicting WithDomain
-	_, err := NewCookieManager(
-		WithCookieName("__Host-Http-session"),
+	cm, err := NewCookieManager(
+		WithIssuer(issuer),
+		WithCookieName("__Secure-jwt"),
 		WithDomain("example.com"),
-		WithSigningKeyHMAC(key, []byte("0123456789abcdef")),
-		WithSigningMethod(jwt.SigningMethodHS256),
-		WithValidationKeysHMAC([][]byte{key}),
-		WithIssuer("iss"), WithAudience("aud"),
+		WithPath("/api"),
 	)
-	assert.Error(err)
-	assert.Contains(err.Error(), "Domain")
+	require.NoError(t, err)
 
-	// Conflicting WithSecure(false)
-	_, err = NewCookieManager(
-		WithCookieName("__Host-Http-session"),
-		WithSecure(false),
-		WithSigningKeyHMAC(key, []byte("0123456789abcdef")),
-		WithSigningMethod(jwt.SigningMethodHS256),
-		WithValidationKeysHMAC([][]byte{key}),
-		WithIssuer("iss"), WithAudience("aud"),
-	)
-	assert.Error(err)
-	assert.Contains(err.Error(), "Secure")
+	w := httptest.NewRecorder()
+	_, err = cm.SetCookie(w, gojwt.IssueRequest{Subject: "user-1"})
+	require.NoError(t, err)
 
-	// Conflicting WithPath("/sub")
-	_, err = NewCookieManager(
-		WithCookieName("__Host-Http-session"),
-		WithPath("/sub"),
-		WithSigningKeyHMAC(key, []byte("0123456789abcdef")),
-		WithSigningMethod(jwt.SigningMethodHS256),
-		WithValidationKeysHMAC([][]byte{key}),
-		WithIssuer("iss"), WithAudience("aud"),
-	)
-	assert.Error(err)
-	assert.Contains(err.Error(), "Path")
+	c := w.Result().Cookies()[0]
+	assert.Equal(t, "__Secure-jwt", c.Name)
+	assert.True(t, c.Secure)
+	assert.Equal(t, "/api", c.Path)
+	assert.Equal(t, "example.com", c.Domain)
+
+	// Fail fast when Secure=false
+	_, err = NewCookieManager(WithIssuer(issuer), WithCookieName("__Secure-jwt"), WithSecure(false))
+	assert.ErrorIs(t, err, ErrInvalidConfig)
+	assert.Contains(t, err.Error(), "Secure")
 }
 
 func TestCookiePrefix_Http(t *testing.T) {
-	assert := assert.New(t)
+	issuer, _ := newEd25519IssuerAndValidator(t, testNow)
 
-	key := []byte("0123456789abcdef0123456789abcdef") // 32 bytes
 	cm, err := NewCookieManager(
+		WithIssuer(issuer),
 		WithCookieName("__Http-session"),
-		WithHTTPOnly(false), // should be forced to true
-		WithSecure(false),   // should be forced to true by __Http-
 		WithDomain("example.com"),
 		WithPath("/api"),
-		WithSigningKeyHMAC(key, []byte("0123456789abcdef")),
-		WithSigningMethod(jwt.SigningMethodHS256),
-		WithValidationKeysHMAC([][]byte{key}),
-		WithIssuer("iss"), WithAudience("aud"),
 	)
-	assert.NoError(err)
-
-	assert.True(cm.httpOnly)
-	assert.True(cm.secure)
-	assert.Equal("/api", cm.path)
-	assert.Equal("example.com", cm.domain)
+	require.NoError(t, err)
 
 	w := httptest.NewRecorder()
-	r := httptest.NewRequest(http.MethodGet, "/", nil)
-	err = cm.SetJWTCookie(w, r, map[string]string{"k": "v"})
-	assert.NoError(err)
+	_, err = cm.SetCookie(w, gojwt.IssueRequest{Subject: "user-1"})
+	require.NoError(t, err)
 
 	c := w.Result().Cookies()[0]
-	assert.Equal("__Http-session", c.Name)
-	assert.True(c.HttpOnly)
-	assert.True(c.Secure)
-	assert.Equal("/api", c.Path)
-	assert.Equal("example.com", c.Domain)
+	assert.Equal(t, "__Http-session", c.Name)
+	assert.True(t, c.HttpOnly)
+	assert.True(t, c.Secure)
+	assert.Equal(t, "/api", c.Path)
+	assert.Equal(t, "example.com", c.Domain)
+
+	// Fail fast when Secure=false or HttpOnly=false
+	_, err = NewCookieManager(WithIssuer(issuer), WithCookieName("__Http-session"), WithSecure(false))
+	assert.ErrorIs(t, err, ErrInvalidConfig)
+
+	_, err = NewCookieManager(WithIssuer(issuer), WithCookieName("__Http-session"), WithHTTPOnly(false))
+	assert.ErrorIs(t, err, ErrInvalidConfig)
+}
+
+func TestCookiePrefix_CaseInsensitiveEnforcement(t *testing.T) {
+	issuer, _ := newEd25519IssuerAndValidator(t, testNow)
+
+	_, err := NewCookieManager(WithIssuer(issuer), WithCookieName("__host-session"), WithDomain("example.com"))
+	assert.ErrorIs(t, err, ErrInvalidConfig)
+
+	_, err = NewCookieManager(WithIssuer(issuer), WithCookieName("__HOST-session"), WithPath("/api"))
+	assert.ErrorIs(t, err, ErrInvalidConfig)
+
+	_, err = NewCookieManager(WithIssuer(issuer), WithCookieName("__Host-HTTP-session"), WithHTTPOnly(false))
+	assert.ErrorIs(t, err, ErrInvalidConfig)
+
+	_, err = NewCookieManager(WithIssuer(issuer), WithCookieName("__secure-session"), WithSecure(false))
+	assert.ErrorIs(t, err, ErrInvalidConfig)
+
+	_, err = NewCookieManager(WithIssuer(issuer), WithCookieName("__http-session"), WithHTTPOnly(false))
+	assert.ErrorIs(t, err, ErrInvalidConfig)
 }

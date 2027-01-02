@@ -1,462 +1,339 @@
 package jwtcookie
 
 import (
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/hmac"
-	"crypto/rsa"
-	"crypto/sha256"
-	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
 	"time"
+	"unicode"
 
-	"github.com/golang-jwt/jwt/v5"
+	gojwt "github.com/stfsy/go-jwt"
 )
 
-// CookieManager manages JWT cookie creation and configuration
+const (
+	// DefaultCookieName is the default HTTP cookie name used when WithCookieName is not provided.
+	// In production, prefer a __Host-Http- prefixed name (e.g. "__Host-Http-session") to prevent
+	// subdomain cookie tossing.
+	DefaultCookieName = "jwt_token"
+	// DefaultMaxAge is the default cookie Max-Age in seconds (15 minutes, aligned with gojwt.DefaultTokenTTL).
+	DefaultMaxAge = 900
+	// MaxCookieBytes is the maximum permitted size of a serialized Set-Cookie header
+	// or incoming cookie value, matching the RFC 6265 browser minimum of 4096 bytes.
+	MaxCookieBytes = 4096
+)
+
+// CookieManager manages issuing, validating, and clearing JWT HTTP cookies
+// using github.com/stfsy/go-jwt for all cryptographic and claims operations.
 type CookieManager struct {
-	secure     bool
-	httpOnly   bool
-	maxAge     int
-	sameSite   http.SameSite
-	domain     string
-	path       string
-	cookieName string
-	issuer     string
-	audience   string
-	signingKey any // Used for signing ([]byte for HMAC, *rsa.PrivateKey for RSA, *ecdsa.PrivateKey for ECDSA)
-	// Typed validation keys for key rotation (avoid boxing/rt type assertions)
-	validationKeysHMAC   [][]byte
-	validationKeysRSA    []*rsa.PublicKey
-	validationKeysECDSA  []*ecdsa.PublicKey
-	signingMethod        jwt.SigningMethod // JWT signing algorithm
-	parser               *jwt.Parser       // cached parser with configured validation options
-	signingKeyKID        string
-	kidSalt              []byte // optional salt for deriving HMAC KIDs deterministically without exposing raw key material
-	validationHMACByKID  map[string][]byte
-	validationRSAByKID   map[string]*rsa.PublicKey
-	validationECDSAByKID map[string]*ecdsa.PublicKey
-	timeFunc             func() time.Time // optional custom time source for parser validations
-	leeway               time.Duration    // optional leeway for time-based validations (exp/nbf/iat)
+	issuer           *gojwt.Issuer
+	validator        *gojwt.Validator
+	secure           bool
+	httpOnly         bool
+	maxAge           int
+	maxAgeFromToken  bool
+	sameSite         http.SameSite
+	domain           string
+	path             string
+	cookieName       string
+	partitioned      bool
 }
 
-// NewCookieManager creates a new CookieManager with the given options
+// NewCookieManager constructs a validated CookieManager with secure defaults:
+// Secure=true, HttpOnly=true, SameSite=Strict, Path="/", MaxAge=900, Name="jwt_token".
+//
+// At least one of WithIssuer or WithValidator must be supplied.
 func NewCookieManager(opts ...Option) (*CookieManager, error) {
-	// Set defaults
 	cm := &CookieManager{
 		secure:     true,
 		httpOnly:   true,
-		maxAge:     3600, // 1 hour default
+		maxAge:     DefaultMaxAge,
 		sameSite:   http.SameSiteStrictMode,
 		path:       "/",
-		cookieName: "jwt_token",
+		cookieName: DefaultCookieName,
 	}
 
-	// Apply options
 	for _, opt := range opts {
-		opt(cm)
-	}
-
-	// Enforce cookie prefix semantics
-	// Custom-supported prefixes:
-	// - __Host-Http-: HttpOnly + __Host- rules
-	// - __Http-: HttpOnly
-	// Standard prefixes:
-	// - __Host-: MUST be Secure, Path=/, and MUST NOT have a Domain attribute
-	// - __Secure-: MUST be Secure (Domain and Path are unconstrained)
-	isHostCookie := strings.HasPrefix(cm.cookieName, "__Host-") || strings.HasPrefix(cm.cookieName, "__Host-Http-")
-	if isHostCookie {
-		if cm.domain != "" {
-			return nil, fmt.Errorf("cookie name prefix __Host- prohibits setting Domain attribute")
-		}
-		if !cm.secure {
-			return nil, fmt.Errorf("cookie name prefix __Host- requires Secure attribute to be true")
-		}
-		if cm.path != "/" {
-			return nil, fmt.Errorf("cookie name prefix __Host- requires Path attribute to be \"/\"")
+		if opt != nil {
+			opt(cm)
 		}
 	}
 
-	if strings.HasPrefix(cm.cookieName, "__Host-Http-") {
-		cm.httpOnly = true
-	} else if strings.HasPrefix(cm.cookieName, "__Secure-") {
-		cm.secure = true
-	}
-	if strings.HasPrefix(cm.cookieName, "__Http-") {
-		cm.httpOnly = true
-		cm.secure = true
+	if cm.issuer == nil && cm.validator == nil {
+		return nil, fmt.Errorf("%w: at least one of issuer or validator must be configured", ErrInvalidConfig)
 	}
 
-	// Require standard identity claims to be configured
-	if cm.issuer == "" {
-		return nil, fmt.Errorf("issuer (iss) must be specified")
-	}
-	if cm.audience == "" {
-		return nil, fmt.Errorf("audience (aud) must be specified")
-	}
-
-	if cm.signingMethod == nil {
-		return nil, fmt.Errorf("signing method must be specified")
-	} else if cm.signingKey == nil {
-		return nil, fmt.Errorf("signing key must be specified")
-	} else if cm.signingMethod == jwt.SigningMethodHS256 ||
-		cm.signingMethod == jwt.SigningMethodHS384 ||
-		cm.signingMethod == jwt.SigningMethodHS512 {
-		if len(cm.validationKeysHMAC) == 0 {
-			return nil, fmt.Errorf("at least one validation key must be specified")
-		}
-		keyBytes, ok := cm.signingKey.([]byte)
-		if !ok {
-			return nil, fmt.Errorf("HMAC signing method requires []byte signing key")
-		}
-
-		// Enforce minimum HMAC key sizes per algorithm
-		var minLen int
-		switch cm.signingMethod {
-		case jwt.SigningMethodHS256:
-			minLen = 32 // 256 bits
-		case jwt.SigningMethodHS384:
-			minLen = 48 // 384 bits
-		case jwt.SigningMethodHS512:
-			minLen = 64 // 512 bits
-		}
-		if len(keyBytes) < minLen {
-			return nil, fmt.Errorf("HMAC signing key too short for %s: got %d bytes, require at least %d bytes", cm.signingMethod.Alg(), len(keyBytes), minLen)
-		}
-		for _, kb := range cm.validationKeysHMAC {
-			if len(kb) < minLen {
-				return nil, fmt.Errorf("HMAC validation key too short for %s: got %d bytes, require at least %d bytes", cm.signingMethod.Alg(), len(kb), minLen)
-			}
-		}
-	} else if cm.signingMethod == jwt.SigningMethodRS256 ||
-		cm.signingMethod == jwt.SigningMethodRS384 ||
-		cm.signingMethod == jwt.SigningMethodRS512 ||
-		cm.signingMethod == jwt.SigningMethodPS256 ||
-		cm.signingMethod == jwt.SigningMethodPS384 ||
-		cm.signingMethod == jwt.SigningMethodPS512 {
-		if len(cm.validationKeysRSA) == 0 {
-			return nil, fmt.Errorf("at least one validation key must be specified")
-		}
-		if _, ok := cm.signingKey.(*rsa.PrivateKey); !ok {
-			return nil, fmt.Errorf("RSA signing method requires *rsa.PrivateKey signing key")
-		}
-		// validation keys are typed; no runtime checks needed here
-	} else if cm.signingMethod == jwt.SigningMethodES256 ||
-		cm.signingMethod == jwt.SigningMethodES384 ||
-		cm.signingMethod == jwt.SigningMethodES512 {
-		if len(cm.validationKeysECDSA) == 0 {
-			return nil, fmt.Errorf("at least one validation key must be specified")
-		}
-		pk, ok := cm.signingKey.(*ecdsa.PrivateKey)
-		if !ok {
-			return nil, fmt.Errorf("ECDSA signing method requires *ecdsa.PrivateKey signing key")
-		}
-		// Enforce curve matches algorithm to avoid runtime signing mismatches
-		switch cm.signingMethod {
-		case jwt.SigningMethodES256:
-			if pk.Curve != elliptic.P256() {
-				return nil, fmt.Errorf("ES256 requires P-256 key (got %T)", pk.Curve)
-			}
-		case jwt.SigningMethodES384:
-			if pk.Curve != elliptic.P384() {
-				return nil, fmt.Errorf("ES384 requires P-384 key (got %T)", pk.Curve)
-			}
-		case jwt.SigningMethodES512:
-			if pk.Curve != elliptic.P521() {
-				return nil, fmt.Errorf("ES512 requires P-521 key (got %T)", pk.Curve)
-			}
+	if cm.issuer != nil {
+		alg := cm.issuer.Algorithm()
+		if isOversizedCookieAlgorithm(alg) {
+			return nil, fmt.Errorf("%w: %s signatures exceed browser 4096-byte cookie limits", ErrUnsupportedCookieAlgorithm, alg)
 		}
 	}
 
-	// Build and cache a JWT parser configured with fixed validation options
-	parserOpts := []jwt.ParserOption{
-		jwt.WithValidMethods([]string{cm.signingMethod.Alg()}),
-		jwt.WithIssuer(cm.issuer),
-		jwt.WithAudience(cm.audience),
+	if err := validateCookieName(cm.cookieName); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 	}
-	if cm.leeway > 0 {
-		parserOpts = append(parserOpts, jwt.WithLeeway(cm.leeway))
+
+	if err := validateCookieAttrValue("domain", cm.domain); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 	}
-	if cm.timeFunc != nil {
-		parserOpts = append(parserOpts, jwt.WithTimeFunc(cm.timeFunc))
+	if err := validateCookieAttrValue("path", cm.path); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 	}
-	cm.parser = jwt.NewParser(parserOpts...)
+	if cm.path != "" && !strings.HasPrefix(cm.path, "/") {
+		return nil, fmt.Errorf("%w: cookie path must start with '/'", ErrInvalidConfig)
+	}
+	if cm.maxAge < 0 {
+		return nil, fmt.Errorf("%w: max age must not be negative (use ClearCookie to expire cookies)", ErrInvalidConfig)
+	}
+	switch cm.sameSite {
+	case http.SameSiteDefaultMode, http.SameSiteLaxMode, http.SameSiteStrictMode, http.SameSiteNoneMode:
+	default:
+		return nil, fmt.Errorf("%w: invalid SameSite mode %d", ErrInvalidConfig, cm.sameSite)
+	}
 
-	// Prepare KID maps for fast lookup
-	switch cm.signingMethod {
-	case jwt.SigningMethodHS256, jwt.SigningMethodHS384, jwt.SigningMethodHS512:
-		// Compute KID for signing key and validation keys
-		cm.validationHMACByKID = make(map[string][]byte, len(cm.validationKeysHMAC))
-		for _, k := range cm.validationKeysHMAC {
-			kid := computeKIDFromSaltedHMAC(cm.kidSalt, k)
-			cm.validationHMACByKID[kid] = k
-		}
+	if err := validateCookiePrefixes(cm); err != nil {
+		return nil, err
+	}
 
-		sk, ok := cm.signingKey.([]byte)
-		if !ok {
-			return nil, fmt.Errorf("HMAC signing method requires []byte signing key")
-		} else if len(sk) == 0 {
-			return nil, fmt.Errorf("HMAC signing key cannot be empty")
-		} else if len(cm.kidSalt) == 0 {
-			return nil, fmt.Errorf("HMAC signing key KID derivation requires non-nil kidSalt for salted KID or empty kidSalt for unsalted KID")
-		}
+	if cm.sameSite == http.SameSiteNoneMode && !cm.secure {
+		return nil, fmt.Errorf("%w: SameSite=None requires Secure=true", ErrInvalidConfig)
+	}
+	if cm.partitioned && !cm.secure {
+		return nil, fmt.Errorf("%w: Partitioned cookies require Secure=true", ErrInvalidConfig)
+	}
 
-		cm.signingKeyKID = computeKIDFromSaltedHMAC(cm.kidSalt, sk)
-	case jwt.SigningMethodRS256, jwt.SigningMethodRS384, jwt.SigningMethodRS512, jwt.SigningMethodPS256, jwt.SigningMethodPS384, jwt.SigningMethodPS512:
-		cm.validationRSAByKID = make(map[string]*rsa.PublicKey, len(cm.validationKeysRSA))
-		for _, pk := range cm.validationKeysRSA {
-			kid, err := computeKIDFromPublicKey(pk)
-			if err != nil {
-				return nil, fmt.Errorf("failed to compute KID from RSA public key: %w", err)
-			}
-			cm.validationRSAByKID[kid] = pk
-		}
-		if pk, ok := cm.signingKey.(*rsa.PrivateKey); ok {
-			if kid, err := computeKIDFromPublicKey(&pk.PublicKey); err == nil {
-				cm.signingKeyKID = kid
-			}
-		}
-	case jwt.SigningMethodES256, jwt.SigningMethodES384, jwt.SigningMethodES512:
-		cm.validationECDSAByKID = make(map[string]*ecdsa.PublicKey, len(cm.validationKeysECDSA))
-		for _, pk := range cm.validationKeysECDSA {
-			if kid, err := computeKIDFromPublicKey(pk); err == nil {
-				cm.validationECDSAByKID[kid] = pk
-			}
-		}
-		if pk, ok := cm.signingKey.(*ecdsa.PrivateKey); ok {
-			if kid, err := computeKIDFromPublicKey(&pk.PublicKey); err == nil {
-				cm.signingKeyKID = kid
-			}
-		}
+	probe := &http.Cookie{
+		Name:        cm.cookieName,
+		Path:        cm.path,
+		Domain:      cm.domain,
+		MaxAge:      cm.maxAge,
+		Secure:      cm.secure,
+		HttpOnly:    cm.httpOnly,
+		SameSite:    cm.sameSite,
+		Partitioned: cm.partitioned,
+	}
+	if err := probe.Valid(); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+	}
+	if len(probe.String()) >= MaxCookieBytes {
+		return nil, fmt.Errorf("%w: cookie attributes alone exceed %d bytes", ErrInvalidConfig, MaxCookieBytes)
 	}
 
 	return cm, nil
 }
 
-// SetJWTCookie creates a JWT token with the provided claims and sets it as an HTTP cookie
-func (cm *CookieManager) SetJWTCookie(w http.ResponseWriter, r *http.Request, customClaims map[string]string) error {
-	return cm.SetJWTCookieWithMaxAge(w, r, customClaims, cm.maxAge)
+// SetCookie issues a signed JWT via the configured go-jwt Issuer and writes it as an HTTP cookie.
+// If the serialized Set-Cookie header exceeds MaxCookieBytes, no cookie is written and ErrCookieTooLarge is returned.
+func (cm *CookieManager) SetCookie(w http.ResponseWriter, req gojwt.IssueRequest) (*gojwt.IssuedToken, error) {
+	if cm == nil || cm.issuer == nil {
+		return nil, ErrIssuerNotConfigured
+	}
+	if w == nil {
+		return nil, fmt.Errorf("%w: response writer must not be nil", ErrInvalidConfig)
+	}
+
+	issued, err := cm.issuer.Issue(req)
+	if err != nil {
+		return nil, fmt.Errorf("issue jwt for cookie: %w", err)
+	}
+
+	maxAge := cm.maxAge
+	if cm.maxAgeFromToken && issued.Claims != nil {
+		ttl := int(issued.Claims.ExpiresAt.Sub(issued.Claims.IssuedAt).Seconds())
+		if ttl > 0 {
+			maxAge = ttl
+		}
+	}
+
+	cookie := &http.Cookie{
+		Name:        cm.cookieName,
+		Value:       issued.Token,
+		Path:        cm.path,
+		Domain:      cm.domain,
+		MaxAge:      maxAge,
+		Secure:      cm.secure,
+		HttpOnly:    cm.httpOnly,
+		SameSite:    cm.sameSite,
+		Partitioned: cm.partitioned,
+	}
+
+	if len(cookie.String()) > MaxCookieBytes {
+		return nil, fmt.Errorf("%w: serialized Set-Cookie header exceeds %d bytes", ErrCookieTooLarge, MaxCookieBytes)
+	}
+
+	http.SetCookie(w, cookie)
+	return issued, nil
 }
 
-// SetJWTCookieWithMaxAge creates a JWT token and sets it as an HTTP cookie using maxAge seconds
-// for both JWT and cookie expiration.
-func (cm *CookieManager) SetJWTCookieWithMaxAge(w http.ResponseWriter, r *http.Request, customClaims map[string]string, maxAge int) error {
-	// Create JWT claims with standard fields
-	now := time.Now()
-	claims := make(jwt.MapClaims, len(customClaims)+6)
-
-	// Verify all claims are valid UTF-8 and use the allowed character set.
-	for k, v := range customClaims {
-		// check key and value are valid UTF-8 and alphanumeric (including +, #, -, _)
-		if !isAlphanumericUtf8(k) {
-			return fmt.Errorf("claim key %q must be valid UTF-8 and contain only [A-Za-z0-9_+#-]", k)
-		}
-		if !isAlphanumericUtf8(v) {
-			return fmt.Errorf("claim value for key %q must be valid UTF-8 and contain only [A-Za-z0-9_+#-]", k)
-		}
+// ValidateRequest extracts the configured cookie from r, rejects duplicate or oversized cookies,
+// and verifies the JWT using the configured go-jwt Validator.
+func (cm *CookieManager) ValidateRequest(r *http.Request) (*gojwt.Claims, error) {
+	if cm == nil || cm.validator == nil {
+		return nil, ErrValidatorNotConfigured
+	}
+	if r == nil {
+		return nil, fmt.Errorf("%w: request must not be nil", ErrInvalidConfig)
 	}
 
-	// Add custom claims first (may include reserved names); we'll re-assert reserved ones below
-	for key, value := range customClaims {
-		claims[key] = value
+	cookies := r.CookiesNamed(cm.cookieName)
+	if len(cookies) == 0 {
+		return nil, ErrMissingCookie
+	}
+	if len(cookies) > 1 {
+		return nil, fmt.Errorf("%w: multiple %q cookies are not allowed", ErrDuplicateCookie, cm.cookieName)
 	}
 
-	// Re-assert server-controlled standard claims to prevent override by callers
-	claims["iat"] = now.Unix()                                          // Issued at
-	claims["nbf"] = now.Unix()                                          // Not before
-	claims["exp"] = now.Add(time.Duration(maxAge) * time.Second).Unix() // Expiration time
-	claims["iss"] = cm.issuer                                           // Issuer
-	claims["aud"] = cm.audience                                         // Audience
-	// when adding new claims, update also the preallocated map size above
-
-	// Create the JWT token
-	token := jwt.NewWithClaims(cm.signingMethod, claims)
-	// Set KID header to allow fast key selection during validation
-	if cm.signingKeyKID != "" {
-		token.Header["kid"] = cm.signingKeyKID
+	rawToken := cookies[0].Value
+	if rawToken == "" {
+		return nil, ErrMissingCookie
+	}
+	if len(rawToken) > MaxCookieBytes {
+		return nil, fmt.Errorf("%w: cookie value exceeds %d bytes", ErrCookieTooLarge, MaxCookieBytes)
+	}
+	if alg, ok := peekJWTAlgorithm(rawToken); ok && isOversizedCookieAlgorithm(alg) {
+		return nil, fmt.Errorf("%w: %s is not permitted for HTTP cookies", ErrUnsupportedCookieAlgorithm, alg)
 	}
 
-	// Sign the token with the signing key
-	tokenString, err := token.SignedString(cm.signingKey)
+	claims, err := cm.validator.ValidateToken(r.Context(), rawToken)
 	if err != nil {
-		return fmt.Errorf("failed to sign JWT token: %w", err)
+		return nil, fmt.Errorf("validate jwt cookie: %w", err)
+	}
+	return claims, nil
+}
+
+// ClearCookie writes an expired cookie with matching attributes (Name, Path, Domain, Secure,
+// HttpOnly, SameSite, Partitioned) to instruct the browser to remove the session cookie.
+func (cm *CookieManager) ClearCookie(w http.ResponseWriter) error {
+	if cm == nil {
+		return fmt.Errorf("%w: cookie manager is not initialized", ErrInvalidConfig)
+	}
+	if w == nil {
+		return fmt.Errorf("%w: response writer must not be nil", ErrInvalidConfig)
 	}
 
-	// Create and set the cookie
 	cookie := &http.Cookie{
-		Name:     cm.cookieName,
-		Value:    tokenString,
-		Path:     cm.path,
-		Domain:   cm.domain,
-		MaxAge:   maxAge,
-		Secure:   cm.secure,
-		HttpOnly: cm.httpOnly,
-		SameSite: cm.sameSite,
+		Name:        cm.cookieName,
+		Value:       "",
+		Path:        cm.path,
+		Domain:      cm.domain,
+		MaxAge:      -1,
+		Expires:     time.Unix(0, 0).UTC(),
+		Secure:      cm.secure,
+		HttpOnly:    cm.httpOnly,
+		SameSite:    cm.sameSite,
+		Partitioned: cm.partitioned,
 	}
 
 	http.SetCookie(w, cookie)
 	return nil
 }
 
-// ClearJWTCookie expires the configured JWT cookie.
-func (cm *CookieManager) ClearJWTCookie(w http.ResponseWriter) error {
-	http.SetCookie(w, &http.Cookie{
-		Name:     cm.cookieName,
-		Value:    "",
-		Path:     cm.path,
-		Domain:   cm.domain,
-		Expires:  time.Unix(1, 0).UTC(),
-		MaxAge:   -1,
-		Secure:   cm.secure,
-		HttpOnly: cm.httpOnly,
-		SameSite: cm.sameSite,
-	})
+// CookieName returns the configured cookie name.
+func (cm *CookieManager) CookieName() string {
+	if cm == nil {
+		return ""
+	}
+	return cm.cookieName
+}
+
+func isOversizedCookieAlgorithm(alg string) bool {
+	return strings.HasPrefix(alg, "ML-DSA-")
+}
+
+// peekJWTAlgorithm extracts the JOSE header "alg" claim from a compact JWT without verifying
+// the signature, allowing ValidateRequest to enforce cookie-specific algorithm restrictions
+// (such as rejecting ML-DSA-*) even when the underlying go-jwt Validator uses its default
+// AllowedAlgorithms. Malformed tokens return ("", false) so go-jwt's Validator produces its
+// standard error classification.
+func peekJWTAlgorithm(rawToken string) (string, bool) {
+	firstDot := strings.IndexByte(rawToken, '.')
+	if firstDot <= 0 {
+		return "", false
+	}
+	headerJSON, err := base64.RawURLEncoding.Strict().DecodeString(rawToken[:firstDot])
+	if err != nil {
+		return "", false
+	}
+	var hdr struct {
+		Alg string `json:"alg"`
+	}
+	if err := json.Unmarshal(headerJSON, &hdr); err != nil || hdr.Alg == "" {
+		return "", false
+	}
+	return hdr.Alg, true
+}
+
+func validateCookiePrefixes(cm *CookieManager) error {
+	// Standard and draft cookie prefixes (matched ASCII case-insensitively per RFC 6265bis):
+	// - __Host-: MUST have Secure=true, Path="/", and empty Domain
+	// - __Host-Http-: __Host- rules + HttpOnly=true
+	// - __Secure-: MUST have Secure=true
+	// - __Http-: MUST have Secure=true and HttpOnly=true
+	lower := strings.ToLower(cm.cookieName)
+	if strings.HasPrefix(lower, "__host-") {
+		if cm.domain != "" {
+			return fmt.Errorf("%w: cookie name prefix __Host- prohibits setting Domain attribute", ErrInvalidConfig)
+		}
+		if !cm.secure {
+			return fmt.Errorf("%w: cookie name prefix __Host- requires Secure attribute to be true", ErrInvalidConfig)
+		}
+		if cm.path != "/" {
+			return fmt.Errorf("%w: cookie name prefix __Host- requires Path attribute to be \"/\"", ErrInvalidConfig)
+		}
+		if strings.HasPrefix(lower, "__host-http-") && !cm.httpOnly {
+			return fmt.Errorf("%w: cookie name prefix __Host-Http- requires HttpOnly attribute to be true", ErrInvalidConfig)
+		}
+	}
+
+	if strings.HasPrefix(lower, "__secure-") && !cm.secure {
+		return fmt.Errorf("%w: cookie name prefix __Secure- requires Secure attribute to be true", ErrInvalidConfig)
+	}
+
+	if strings.HasPrefix(lower, "__http-") {
+		if !cm.secure {
+			return fmt.Errorf("%w: cookie name prefix __Http- requires Secure attribute to be true", ErrInvalidConfig)
+		}
+		if !cm.httpOnly {
+			return fmt.Errorf("%w: cookie name prefix __Http- requires HttpOnly attribute to be true", ErrInvalidConfig)
+		}
+	}
 
 	return nil
 }
 
-// GetClaimsOfValid validates the JWT token from the request cookie and returns the claims
-func (cm *CookieManager) GetClaimsOfValid(r *http.Request) (jwt.MapClaims, error) {
-	// Get the cookie from the request
-	cookie, err := r.Cookie(cm.cookieName)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get cookie: %w", err)
+// validateCookieName verifies that name is a valid RFC 6265 / RFC 2616 HTTP token.
+func validateCookieName(name string) error {
+	if name == "" {
+		return fmt.Errorf("cookie name must not be empty")
 	}
+	for i := range len(name) {
+		c := name[i]
+		if !isCookieTokenByte(c) {
+			return fmt.Errorf("cookie name contains invalid character %q", c)
+		}
+	}
+	return nil
+}
 
-	tokenString := cookie.Value
-
-	// Try to validate with each key (supports key rotation). If KID is present, try that key first.
-	var lastErr error
-	kid, _ := parseKID(tokenString)
-
-	switch cm.signingMethod {
-	case jwt.SigningMethodHS256, jwt.SigningMethodHS384, jwt.SigningMethodHS512:
-		if kid != "" {
-			if publicKey, ok := cm.validationHMACByKID[kid]; ok {
-				if publicKey != nil {
-					if claims, err := validateWithKey(cm, tokenString, publicKey); err == nil {
-						return claims, nil
-					} else {
-						lastErr = err
-					}
-				}
-			}
-		}
-		// Fall back to iterating remaining keys
-		for _, key := range cm.validationKeysHMAC {
-			if claims, err := validateWithKey(cm, tokenString, key); err == nil {
-				return claims, nil
-			} else {
-				lastErr = err
-			}
-		}
-	case jwt.SigningMethodRS256, jwt.SigningMethodRS384, jwt.SigningMethodRS512, jwt.SigningMethodPS256, jwt.SigningMethodPS384, jwt.SigningMethodPS512:
-		if kid != "" {
-			publicKey := cm.validationRSAByKID[kid]
-			if publicKey != nil {
-				if claims, err := validateWithKey(cm, tokenString, publicKey); err == nil {
-					return claims, nil
-				} else {
-					lastErr = err
-				}
-			}
-		}
-
-		// Fall back to iterating remaining keys
-		for _, key := range cm.validationKeysRSA {
-			if claims, err := validateWithKey(cm, tokenString, key); err == nil {
-				return claims, nil
-			} else {
-				lastErr = err
-			}
-		}
-	case jwt.SigningMethodES256, jwt.SigningMethodES384, jwt.SigningMethodES512:
-		if kid != "" {
-			publicKey := cm.validationECDSAByKID[kid]
-			if publicKey != nil {
-				if claims, err := validateWithKey(cm, tokenString, publicKey); err == nil {
-					return claims, nil
-				} else {
-					lastErr = err
-				}
-			}
-		}
-
-		// Fall back to iterating remaining keys
-		for _, key := range cm.validationKeysECDSA {
-			if claims, err := validateWithKey(cm, tokenString, key); err == nil {
-				return claims, nil
-			} else {
-				lastErr = err
-			}
-		}
+func isCookieTokenByte(c byte) bool {
+	if c <= 0x20 || c >= 0x7f {
+		return false
+	}
+	switch c {
+	case '(', ')', '<', '>', '@', ',', ';', ':', '\\', '"', '/', '[', ']', '?', '=', '{', '}':
+		return false
 	default:
-		return nil, fmt.Errorf("unexpected signing method: %v", cm.signingMethod.Alg())
+		return true
 	}
-
-	// None of the keys validated the token
-	if lastErr != nil {
-		return nil, fmt.Errorf("failed to validate token: %w", lastErr)
-	}
-	return nil, fmt.Errorf("token is invalid")
 }
 
-// Shared helper to validate with a single key and return claims
-func validateWithKey(cm *CookieManager, tokenString string, key any) (jwt.MapClaims, error) {
-	token, err := cm.parser.Parse(tokenString, func(token *jwt.Token) (any, error) { return key, nil })
-	if err == nil && token.Valid {
-		claims, ok := token.Claims.(jwt.MapClaims)
-		if !ok {
-			return nil, fmt.Errorf("failed to parse claims")
-		}
-		return claims, nil
-	}
-	return nil, err
-}
-
-// computeKIDFromPublicKey returns a short KID for a public key by hashing the DER-encoded
-// SubjectPublicKeyInfo with SHA-256 and encoding the first 16 bytes (128 bits) using base64url (no padding).
-func computeKIDFromPublicKey(pk any) (string, error) {
-	der, err := x509.MarshalPKIXPublicKey(pk)
-	if err != nil {
-		return "", err
-	}
-	sum := sha256.Sum256(der)
-	return base64.RawURLEncoding.EncodeToString(sum[:16]), nil
-}
-
-// computeKIDFromSaltedHMAC derives a KID for an HMAC key using HMAC-SHA256 with a caller-provided salt,
-// returning base64url encoding of the first 16 bytes (128 bits). This avoids revealing a hash of the raw key.
-func computeKIDFromSaltedHMAC(salt, key []byte) string {
-	mac := hmac.New(sha256.New, salt)
-	mac.Write(key)
-	sum := mac.Sum(nil)
-	return base64.RawURLEncoding.EncodeToString(sum[:16])
-}
-
-// parseKID extracts the kid field from the JWT header without verifying the token.
-func parseKID(token string) (string, error) {
-	parts := strings.Split(token, ".")
-	if len(parts) < 2 {
-		return "", fmt.Errorf("malformed token")
-	}
-	headerB64 := parts[0]
-	headerJSON, err := base64.RawURLEncoding.DecodeString(headerB64)
-	if err != nil {
-		return "", err
-	}
-	var header map[string]any
-	if err := json.Unmarshal(headerJSON, &header); err != nil {
-		return "", err
-	}
-	if v, ok := header["kid"]; ok {
-		if s, ok := v.(string); ok {
-			return s, nil
+func validateCookieAttrValue(attr, val string) error {
+	for _, r := range val {
+		if unicode.IsControl(r) || r == ';' {
+			return fmt.Errorf("cookie %s must not contain control characters or ';'", attr)
 		}
 	}
-	return "", nil
+	return nil
 }
